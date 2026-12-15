@@ -226,26 +226,28 @@ USER_SETTINGS_COLUMNS: list[tuple[str, str]] = [
 ]
 
 
-@contextmanager
-def db(write: bool = False):
-    """Open a short-lived SQLite connection.
-
-    write=True wraps the block in a BEGIN IMMEDIATE transaction that is
-    committed on success and rolled back on any error. The connection is
-    always closed.
-    """
+def _open_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    return conn
+
+
+@contextmanager
+def db(write: bool = False):
+    """Open a short-lived SQLite connection safely without nested BEGIN errors."""
+    conn = _open_conn()
+    started_tx = False
     try:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 15000")
-        if write:
+        if write and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
         yield conn
-        if write:
+        if started_tx and conn.in_transaction:
             conn.execute("COMMIT")
     except BaseException:
-        if write:
+        if started_tx and conn.in_transaction:
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
@@ -287,54 +289,62 @@ def _ensure_user_settings_schema(conn: sqlite3.Connection) -> None:
 
 def init_schema() -> None:
     """Create nexora_chat.db and every table (idempotent, non-destructive)."""
-    conn = sqlite3.connect(str(DB_PATH), timeout=15)
-    conn.row_factory = sqlite3.Row
+    conn = _open_conn()
     try:
         conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(SCHEMA)
-        _ensure_user_settings_schema(conn)
-
-        # Upgrade older databases whose messages were limited to 2,000 chars.
-        sql_row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
-        ).fetchone()
-        table_sql = (sql_row[0] or "") if sql_row else ""
-        if "BETWEEN 1 AND 2000" in table_sql:
-            conn.execute("PRAGMA foreign_keys = OFF")
+        if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                CREATE TABLE messages_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-                    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000000),
-                    created_at TEXT NOT NULL,
-                    read_at TEXT
+        try:
+            conn.executescript(SCHEMA)
+            _ensure_user_settings_schema(conn)
+
+            # Upgrade older databases whose messages were limited to 2,000 chars.
+            sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+            ).fetchone()
+            table_sql = (sql_row[0] or "") if sql_row else ""
+            if "BETWEEN 1 AND 2000" in table_sql:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.execute(
+                    """
+                    CREATE TABLE messages_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                        sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000000),
+                        created_at TEXT NOT NULL,
+                        read_at TEXT
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                INSERT INTO messages_new (id, conversation_id, sender_id, body, created_at, read_at)
-                SELECT id, conversation_id, sender_id, body, created_at, read_at FROM messages
-                """
-            )
-            conn.execute("DROP TABLE messages")
-            conn.execute("ALTER TABLE messages_new RENAME TO messages")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, id)"
-            )
-            conn.commit()
-            conn.execute("PRAGMA foreign_keys = ON")
-        conn.commit()
+                conn.execute(
+                    """
+                    INSERT INTO messages_new (id, conversation_id, sender_id, body, created_at, read_at)
+                    SELECT id, conversation_id, sender_id, body, created_at, read_at FROM messages
+                    """
+                )
+                conn.execute("DROP TABLE messages")
+                conn.execute("ALTER TABLE messages_new RENAME TO messages")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, id)"
+                )
+                conn.execute("PRAGMA foreign_keys = ON")
+
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
     finally:
         conn.close()
 
 
 @st.cache_resource(show_spinner=False)
-def _init_once(path: str, schema_rev: int = 2) -> bool:
+def _init_once(path: str, schema_rev: int = 3) -> bool:
     init_schema()
     return True
 
