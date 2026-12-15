@@ -930,6 +930,37 @@ html,body,[data-testid="stApp"],button,input,textarea{
   background:rgba(255,255,255,.04);border:1px solid var(--nx-line);}
 .nx-card .nx-sub{font-size:.76rem;color:var(--nx-muted);}
 
+/* ── Force the dark palette even when Streamlit starts in its light theme ── */
+html{color-scheme:dark;}
+[data-testid="stApp"], [data-testid="stSidebar"], [data-testid="stSidebarContent"]{color:var(--nx-text);}
+.nx-card, .nx-contact, .nx-head, .nx-welcome, .nx-call, .nx-hero{color:var(--nx-text);}
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, [data-testid="stCheckbox"] p,
+[data-testid="stMarkdownContainer"] p, [data-testid="stMarkdownContainer"] li,
+[data-testid="stMarkdownContainer"] strong, [data-testid="stApp"] h1, [data-testid="stApp"] h2,
+[data-testid="stApp"] h3, [data-baseweb="tab"] p, [data-baseweb="tab"] button{color:var(--nx-text) !important;}
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p{color:var(--nx-muted) !important;}
+.nx-tag, .nx-sub, .nx-time, .nx-prev, .nx-status{color:var(--nx-muted);}
+.nx-status.on, .nx-prev.live{color:#34D399;}
+[data-baseweb="input"], [data-baseweb="base-input"]{background:rgba(255,255,255,.05) !important;border-radius:12px;}
+[data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea{
+  color:var(--nx-text) !important;-webkit-text-fill-color:var(--nx-text);caret-color:var(--nx-text);background:transparent !important;}
+[data-testid="stTextInput"] input::placeholder, [data-testid="stChatInput"] textarea::placeholder{
+  color:var(--nx-muted) !important;-webkit-text-fill-color:var(--nx-muted);opacity:1;}
+[data-testid="stChatInput"] > div, [data-testid="stChatInputContainer"]{background:transparent !important;}
+[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code{
+  background:#0C1222 !important;color:var(--nx-text) !important;border-radius:12px;}
+[data-testid="stCode"]{border:1px solid var(--nx-line);}
+[data-testid="stCode"] button{color:var(--nx-text) !important;}
+[data-testid="stPopoverBody"], [data-baseweb="popover"] > div{background:#10182A !important;color:var(--nx-text);
+  border:1px solid var(--nx-line);border-radius:16px;}
+[data-testid="stAlert"], [data-testid="stAlertContainer"]{background:rgba(255,255,255,.06) !important;
+  border:1px solid var(--nx-line);border-radius:12px;color:var(--nx-text);}
+[data-testid="stToast"]{background:#10182A !important;color:var(--nx-text) !important;border:1px solid var(--nx-line);}
+[data-testid="stHeader"] button, [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] button{
+  color:var(--nx-text) !important;}
+[data-testid="stCheckbox"] span[role="checkbox"]{border-color:var(--nx-muted);}
+.stButton > button p, [data-testid="stFormSubmitButton"] button p{color:inherit !important;}
+
 @media (max-width: 640px){
   [data-testid="stMainBlockContainer"], .block-container{padding:.8rem .8rem 6rem;}
   .nx-bubble{max-width:86%;}
