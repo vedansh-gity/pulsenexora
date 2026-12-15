@@ -9,6 +9,7 @@ The SQLite database (nexora_chat.db) and all tables are created automatically.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -37,8 +38,9 @@ PULSE_RE = re.compile(r"^PULSE-[A-Z]{2}[0-9]{3}-[A-Z]{2}[0-9]{3}$")
 MIN_PASSWORD_LEN = 8
 MAX_PASSWORD_LEN = 128
 MAX_DISPLAY_NAME = 40
-MAX_MESSAGE_LEN = 2000
+MAX_MESSAGE_LEN = 1_000_000  # supports very long pasted messages
 
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB per attachment
 PAGE_SIZE = 150                 # messages loaded per conversation view
 CHAT_REFRESH_SECONDS = 2        # live message refresh
 SIDEBAR_REFRESH_SECONDS = 3     # contact list / previews / unread refresh
@@ -174,9 +176,18 @@ CREATE TABLE IF NOT EXISTS messages (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     sender_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    body            TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 2000),
+    body            TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000000),
     created_at      TEXT NOT NULL,
     read_at         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS message_attachments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id  INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    file_name   TEXT NOT NULL,
+    mime_type   TEXT NOT NULL,
+    file_data   BLOB NOT NULL,
+    file_size   INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conv      ON messages (conversation_id, id);
@@ -221,6 +232,33 @@ def init_schema() -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)
+        # Upgrade older databases whose messages were limited to 2,000 chars.
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+        ).fetchone()
+        table_sql = (sql_row[0] or "") if sql_row else ""
+        if "BETWEEN 1 AND 2000" in table_sql:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""
+                CREATE TABLE messages_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000000),
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                )
+            """)
+            conn.execute("""
+                INSERT INTO messages_new (id, conversation_id, sender_id, body, created_at, read_at)
+                SELECT id, conversation_id, sender_id, body, created_at, read_at FROM messages
+            """)
+            conn.execute("DROP TABLE messages")
+            conn.execute("ALTER TABLE messages_new RENAME TO messages")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, id)")
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
     finally:
         conn.close()
@@ -579,7 +617,7 @@ def send_message(me: int, conv_id: int, body: str):
     if not text:
         return False, "Type a message first."
     if len(text) > MAX_MESSAGE_LEN:
-        return False, f"Messages are limited to {MAX_MESSAGE_LEN} characters."
+        return False, f"Messages are limited to {MAX_MESSAGE_LEN:,} characters."
     with db(write=True) as c:
         conv = c.execute(
             "SELECT user_a_id, user_b_id FROM conversations WHERE id=?", (conv_id,)
@@ -596,6 +634,44 @@ def send_message(me: int, conv_id: int, body: str):
     return True, "Sent."
 
 
+def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data: bytes):
+    """Store an image, audio, or video attachment in SQLite."""
+    if not data:
+        return False, "The selected file is empty."
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        return False, "Attachments are limited to 20 MB each."
+    allowed = (
+        mime_type.startswith("image/")
+        or mime_type.startswith("audio/")
+        or mime_type.startswith("video/")
+    )
+    if not allowed:
+        return False, "Only image, audio, and video files are supported."
+    safe_name = Path(file_name or "attachment").name[:180]
+    label = "[Image]" if mime_type.startswith("image/") else (
+        "[Audio]" if mime_type.startswith("audio/") else "[Video]"
+    )
+    with db(write=True) as c:
+        conv = c.execute(
+            "SELECT user_a_id, user_b_id FROM conversations WHERE id=?", (conv_id,)
+        ).fetchone()
+        if conv is None or me not in (conv["user_a_id"], conv["user_b_id"]):
+            return False, "Conversation not found."
+        other = conv["user_b_id"] if conv["user_a_id"] == me else conv["user_a_id"]
+        if not _are_friends(c, me, other):
+            return False, "You can only message accepted contacts."
+        cur = c.execute(
+            "INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)",
+            (conv_id, me, label, ts()),
+        )
+        c.execute(
+            "INSERT INTO message_attachments (message_id, file_name, mime_type, file_data, file_size) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (cur.lastrowid, safe_name, mime_type, sqlite3.Binary(data), len(data)),
+        )
+    return True, "Attachment sent."
+
+
 def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
     """Returns (messages oldest->newest, total_count). Empty for non-participants."""
     with db() as c:
@@ -609,10 +685,11 @@ def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
             "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conv_id,)
         ).fetchone()[0]
         rows = c.execute(
-            "SELECT id, sender_id, body, created_at, read_at FROM ("
-            "  SELECT id, sender_id, body, created_at, read_at FROM messages "
-            "  WHERE conversation_id=? ORDER BY id DESC LIMIT ?"
-            ") ORDER BY id ASC",
+            "SELECT m.id, m.sender_id, m.body, m.created_at, m.read_at, "
+            "a.file_name, a.mime_type, a.file_data, a.file_size "
+            "FROM (SELECT id, sender_id, body, created_at, read_at FROM messages "
+            "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) m "
+            "LEFT JOIN message_attachments a ON a.message_id=m.id ORDER BY m.id ASC",
             (conv_id, limit),
         ).fetchall()
     return [dict(r) for r in rows], total
@@ -756,6 +833,19 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
             last_day = local.date()
         mine = m["sender_id"] == me
         body = highlight(m["body"], q).replace("\n", "<br>")
+        media_html = ""
+        if m.get("file_data") is not None:
+            encoded = base64.b64encode(m["file_data"]).decode("ascii")
+            mime = esc(m.get("mime_type") or "application/octet-stream")
+            filename = esc(m.get("file_name") or "attachment")
+            uri = f"data:{mime};base64,{encoded}"
+            if mime.startswith("image/"):
+                media_html = f'<img class="nx-media-image" src="{uri}" alt="{filename}">'
+            elif mime.startswith("audio/"):
+                media_html = f'<audio class="nx-media-player" controls preload="metadata" src="{uri}"></audio>'
+            elif mime.startswith("video/"):
+                media_html = f'<video class="nx-media-video" controls preload="metadata" src="{uri}"></video>'
+            media_html += f'<div class="nx-file-name">{filename} · {m.get("file_size", 0) // 1024} KB</div>'
         tick = ""
         if mine:
             tick = (
@@ -765,7 +855,7 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
             )
         chunks.append(
             f'<div class="nx-row {"out" if mine else "in"}"><div class="nx-bubble">'
-            f'<div class="nx-text">{body}</div>'
+            f'<div class="nx-text">{body}</div>{media_html}'
             f'<div class="nx-meta">{esc(fmt_clock(local))}{tick}</div></div></div>'
         )
     if not chunks:
@@ -897,6 +987,10 @@ html,body,[data-testid="stApp"],button,input,textarea{
   font-size:.66rem;opacity:.72;margin-top:2px;}
 .nx-tick{letter-spacing:-2px;}
 .nx-tick.read{color:#BFF3FF;opacity:1;}
+.nx-text{white-space:normal;overflow-wrap:anywhere;word-break:break-word;}
+.nx-media-image,.nx-media-video{display:block;max-width:100%;max-height:360px;border-radius:12px;margin-top:8px;}
+.nx-media-player{display:block;width:min(100%,360px);margin-top:8px;}
+.nx-file-name{font-size:.7rem;opacity:.75;margin-top:4px;overflow-wrap:anywhere;}
 .nx-text mark{background:rgba(255,214,102,.9);color:#10182A;border-radius:4px;padding:0 2px;}
 .nx-day{display:flex;justify-content:center;margin:10px 0 4px;}
 .nx-day span{font-size:.72rem;padding:4px 12px;border-radius:999px;
@@ -1434,11 +1528,58 @@ def render_main(me: dict) -> None:
         render_call(me, contact, conv)
         return
 
-    # Composer must be a top-level element so Streamlit pins it to the bottom.
-    # It is processed BEFORE the message list renders, so a sent message is
-    # visible in the very same run.
-    draft = st.chat_input(f"Message {contact['display_name']}", key=f"composer_{conv['id']}",
-                          max_chars=MAX_MESSAGE_LEN)
+    # Attachments and voice recording; composer accepts very long pasted text.
+    with st.popover("＋ Attach media", icon=":material/attach_file:"):
+        with st.form(f"upload_form_{conv['id']}", clear_on_submit=True):
+            uploaded = st.file_uploader(
+                "Choose an image, audio, or video",
+                type=["png", "jpg", "jpeg", "gif", "webp", "mp3", "wav", "m4a",
+                      "ogg", "aac", "mp4", "mov", "webm", "m4v"],
+                accept_multiple_files=False,
+                help="Maximum file size: 20 MB.",
+                key=f"media_upload_{conv['id']}",
+            )
+            upload_submit = st.form_submit_button("Send attachment", type="primary", width="stretch")
+        if upload_submit:
+            if uploaded is None:
+                st.warning("Choose a file first.")
+            else:
+                mime = uploaded.type or ""
+                if not mime.startswith(("image/", "audio/", "video/")):
+                    ext = Path(uploaded.name).suffix.lower()
+                    mime = {
+                        ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg",
+                        ".gif":"image/gif", ".webp":"image/webp", ".mp3":"audio/mpeg",
+                        ".wav":"audio/wav", ".m4a":"audio/mp4", ".ogg":"audio/ogg",
+                        ".aac":"audio/aac", ".mp4":"video/mp4", ".mov":"video/quicktime",
+                        ".webm":"video/webm", ".m4v":"video/x-m4v",
+                    }.get(ext, mime)
+                ok, msg = send_attachment(me["id"], conv["id"], uploaded.name, mime, uploaded.getvalue())
+                (st.toast if ok else st.error)(msg)
+                if ok:
+                    st.rerun()
+
+        st.divider()
+        st.caption("Or record a voice message")
+        rec_version = st.session_state.get(f"audio_record_version_{conv['id']}", 0)
+        recording = st.audio_input("Record audio", key=f"audio_record_{conv['id']}_{rec_version}")
+        if recording is not None:
+            st.audio(recording)
+            if st.button("Send voice message", key=f"send_recording_{conv['id']}_{rec_version}", type="primary"):
+                ok, msg = send_attachment(
+                    me["id"], conv["id"], "voice-message.wav",
+                    recording.type or "audio/wav", recording.getvalue()
+                )
+                (st.toast if ok else st.error)(msg)
+                if ok:
+                    st.session_state[f"audio_record_version_{conv['id']}"] = rec_version + 1
+                    st.rerun()
+
+    draft = st.chat_input(
+        f"Message {contact['display_name']} — paste long text here",
+        key=f"composer_{conv['id']}",
+        max_chars=MAX_MESSAGE_LEN,
+    )
     if draft:
         ok, msg = send_message(me["id"], conv["id"], draft)
         if not ok:
