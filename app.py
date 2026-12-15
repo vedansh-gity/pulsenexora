@@ -1,21 +1,3 @@
-I inspected your `app (6).py` file (`nexora_chat.db` with `users`, `user_settings`, `friend_requests`, `friendships`, `conversations`, `messages`, and `message_attachments`, plus VDO.Ninja video calls, media attachments, voice recording, and long-text messaging).
-
-### Why `no such table: user_settings` Occurred & What Was Updated
-
-* **Schema & Migration Guard:** In your uploaded file, `user_settings` was only created inside `_init_once(str(DB_PATH))` (cached via `@st.cache_resource`) and `init_schema()`. If an earlier cached initialization ran before a database/table change or if columns were missing, a query could hit a missing table or column. I added a schema/migration helper (`ensure_database_ready()`) that runs `init_schema()` and inspects `PRAGMA table_info(user_settings)` to safely add `theme_mode`, `message_preview`, and `enter_to_send` without ever deleting, resetting, or overwriting `nexora_chat.db` or existing data.
-* **Complete Settings Page (`render_settings`):**
-* **Profile:** Upload PNG, JPG, JPEG, and WEBP images (up to 5 MB), preview before saving, save permanently to SQLite (`user_settings.profile_picture` and `profile_mime`), remove the picture, and render profile avatars across the sidebar, contacts, requests, and chat header.
-* **Notifications:** Toggle notification sounds on/off and choose between **Classic**, **Soft**, and **Chime**, persisted per user in SQLite and enforced in `notifier_body` so no sound plays when disabled.
-* **Account:** Displays display name, `@username`, Pulse ID, and last-seen info, with a **Log out** button that clears session state without deleting the user account or chat history.
-* **General:** Persists **Appearance** (`Dark` / `Light`), **Message previews** (`message_preview`), and **Send shortcut** (`enter_to_send`) per user in `user_settings`.
-
-
-
-### File to Replace on GitHub
-
-Replace **`app.py`** in your GitHub repository with the complete file below (keeping your existing `requirements.txt` and any existing `nexora_chat.db` untouched), then push to redeploy on Streamlit Community Cloud. *(Note: I did not run a live Streamlit server or browser session here, so runtime/audio playback was not executed in a live browser.)*
-
-```python
 """
 NEXORA PULSE — your digital universe.
 
@@ -2205,5 +2187,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-```
