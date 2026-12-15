@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS users (
     last_seen     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id          INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    profile_picture  BLOB,
+    profile_mime     TEXT,
+    sound_enabled    INTEGER NOT NULL DEFAULT 1,
+    sound_style      TEXT NOT NULL DEFAULT 'classic'
+);
+
 CREATE TABLE IF NOT EXISTS friend_requests (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     sender_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -232,6 +240,13 @@ def init_schema() -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)
+        # Idempotent settings migration for databases created by older app versions.
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            profile_picture BLOB, profile_mime TEXT,
+            sound_enabled INTEGER NOT NULL DEFAULT 1,
+            sound_style TEXT NOT NULL DEFAULT 'classic'
+        )""")
         # Upgrade older databases whose messages were limited to 2,000 chars.
         sql_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
@@ -378,8 +393,31 @@ def get_user(user_id: int | None):
     if user_id is None:
         return None
     with db() as c:
-        row = c.execute(f"SELECT {USER_COLUMNS} FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = c.execute(
+            f"SELECT {USER_COLUMNS}, s.profile_picture, s.profile_mime, "
+            "COALESCE(s.sound_enabled, 1) AS sound_enabled, "
+            "COALESCE(s.sound_style, 'classic') AS sound_style "
+            "FROM users u LEFT JOIN user_settings s ON s.user_id=u.id WHERE u.id = ?",
+            (user_id,),
+        ).fetchone()
     return dict(row) if row else None
+
+
+def save_user_settings(user_id: int, sound_enabled: bool, sound_style: str,
+                       profile_picture: bytes | None = None, profile_mime: str | None = None,
+                       update_picture: bool = False) -> None:
+    sound_style = sound_style if sound_style in {"classic", "soft", "chime"} else "classic"
+    with db(write=True) as c:
+        c.execute(
+            "INSERT INTO user_settings (user_id, sound_enabled, sound_style) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET sound_enabled=excluded.sound_enabled, sound_style=excluded.sound_style",
+            (user_id, int(bool(sound_enabled)), sound_style),
+        )
+        if update_picture:
+            c.execute(
+                "UPDATE user_settings SET profile_picture=?, profile_mime=? WHERE user_id=?",
+                (profile_picture, profile_mime, user_id),
+            )
 
 
 def find_user_by_pulse(pulse: str):
@@ -798,6 +836,18 @@ def avatar_html(name: str, uid: int, size: int = 46, online: bool | None = None)
     return (
         f'<div class="nx-av" style="--sz:{size}px;--g1:{g1};--g2:{g2}">{initials(name)}{dot}</div>'
     )
+
+
+def profile_avatar_html(user: dict, size: int = 46, online: bool | None = None) -> str:
+    picture = user.get("profile_picture")
+    mime = user.get("profile_mime") or "image/jpeg"
+    if picture:
+        encoded = base64.b64encode(picture).decode("ascii")
+        dot = f'<i class="nx-dot {"on" if online else "off"}"></i>' if online is not None else ""
+        return (f'<div class="nx-av" style="--sz:{size}px;background-image:url(data:{esc(mime)};base64,{encoded});'
+                'background-size:cover;background-position:center;color:transparent">'
+                f'&nbsp;{dot}</div>')
+    return avatar_html(user.get("display_name", "?"), user.get("id", 0), size, online)
 
 
 def short_preview(text: str, limit: int = 34) -> str:
@@ -1355,7 +1405,7 @@ def render_sidebar(me: dict) -> None:
             with c1:
                 st.html(
                     '<div class="nx-card" style="padding:6px 10px">'
-                    + avatar_html(me["display_name"], me["id"], 36, True)
+                    + profile_avatar_html(me, 36, True)
                     + f'<div style="min-width:0"><div class="nx-name">{esc(me["display_name"])}</div>'
                     + f'<div class="nx-sub">@{esc(me["username"])}</div></div></div>'
                 )
@@ -1378,8 +1428,9 @@ def render_sidebar(me: dict) -> None:
                      width="stretch"):
             st.session_state.side_view = "requests"
             st.rerun()
-
-        st.toggle("Notification sounds", value=True, key="sound_on")
+        if st.button("⚙️ Settings", key="nav_settings", type="primary" if view == "settings" else "secondary", width="stretch"):
+            st.session_state.side_view = "settings"
+            st.rerun()
 
         if view == "chats":
             query = st.text_input("Search contacts", key="contact_search",
@@ -1387,6 +1438,8 @@ def render_sidebar(me: dict) -> None:
             st.fragment(sidebar_chats_body, run_every=SIDEBAR_REFRESH_SECONDS)(me["id"], query)
         elif view == "requests":
             st.fragment(sidebar_requests_body, run_every=SIDEBAR_REFRESH_SECONDS)(me["id"])
+        elif view == "settings":
+            st.caption("Settings are available in the main panel.")
         else:
             sidebar_add_body(me)
 
@@ -1526,7 +1579,62 @@ def render_call(me: dict, contact: dict, conv: dict) -> None:
         st.rerun()
 
 
+def render_settings(me: dict) -> None:
+    st.markdown("# Settings")
+    st.caption("Manage your profile and how NEXORA PULSE behaves.")
+    st.markdown("### Profile")
+    c1, c2 = st.columns([1, 3], vertical_alignment="center")
+    with c1:
+        st.html(profile_avatar_html(me, 88))
+    with c2:
+        st.markdown(f"**{esc(me['display_name'])}**")
+        st.caption(f"@{esc(me['username'])} · {esc(me['pulse_id'])}")
+    upload = st.file_uploader("Profile picture", type=["png", "jpg", "jpeg", "webp"],
+                              key="settings_profile_upload", help="Choose a PNG, JPG, or WEBP image (max 5 MB).")
+    if upload is not None:
+        raw = upload.getvalue()
+        if len(raw) > 5 * 1024 * 1024:
+            st.error("Profile pictures must be 5 MB or smaller.")
+        else:
+            st.image(raw, caption="Picture preview", width=150)
+    st.markdown("### Notifications")
+    sounds = st.toggle("Play notification sounds", value=bool(me.get("sound_enabled", 1)), key="settings_sound_enabled")
+    sound_names = {"classic": "Classic", "soft": "Soft", "chime": "Chime"}
+    style = st.selectbox("Notification sound", options=list(sound_names),
+                         format_func=lambda value: sound_names[value],
+                         index=list(sound_names).index(me.get("sound_style", "classic") if me.get("sound_style", "classic") in sound_names else "classic"),
+                         key="settings_sound_style", disabled=not sounds)
+    if st.button("Save settings", key="save_settings_btn", type="primary", width="stretch"):
+        try:
+            picture_bytes = upload.getvalue() if upload is not None and len(upload.getvalue()) <= 5 * 1024 * 1024 else None
+            picture_mime = upload.type if upload is not None and picture_bytes is not None else None
+            save_user_settings(me["id"], sounds, style, picture_bytes, picture_mime,
+                               update_picture=upload is not None and picture_bytes is not None)
+            st.session_state.sound_on = bool(sounds)
+            st.toast("Settings saved.")
+            st.rerun()
+        except (sqlite3.Error, ValueError) as exc:
+            st.error(f"Could not save settings: {exc}")
+    if me.get("profile_picture") and st.button("Remove profile picture", key="remove_profile_picture"):
+        try:
+            save_user_settings(me["id"], bool(me.get("sound_enabled", 1)), me.get("sound_style", "classic"),
+                               None, None, update_picture=True)
+            st.toast("Profile picture removed.")
+            st.rerun()
+        except sqlite3.Error as exc:
+            st.error(f"Could not remove profile picture: {exc}")
+    st.divider()
+    st.markdown("### Account")
+    st.caption("You can safely sign out. Your account and chat history will remain saved on this device/server database.")
+    if st.button("Log out", key="settings_logout_btn", icon=":material/logout:"):
+        log_out()
+        st.rerun()
+
+
 def render_main(me: dict) -> None:
+    if st.session_state.get("side_view") == "settings":
+        render_settings(me)
+        return
     contact_id = st.session_state.get("active_contact")
     if not contact_id:
         render_welcome(me)
@@ -1635,6 +1743,10 @@ _AUDIO_HELPER_JS = """
       var c = getCtx(); if (!c) return;
       if (kind === "ring") {
         for (var i = 0; i < 3; i++) { tone(c, 740, i*1.1, .35, .2); tone(c, 988, i*1.1 + .4, .35, .2); }
+      } else if (kind === "soft") {
+        tone(c, 660, 0, .20, .10);
+      } else if (kind === "chime") {
+        tone(c, 1046, 0, .12, .15); tone(c, 1568, .13, .22, .13);
       } else {
         tone(c, 880, 0, .14, .18); tone(c, 1320, .12, .24, .16);
       }
@@ -1702,7 +1814,8 @@ def notifier_body(me_id: int) -> None:
         # (previous is None: a call that was already running at login is not rung)
 
     if play and ss.get("sound_on", True):
-        st.html(sound_html(play), unsafe_allow_javascript=True)
+        sound_kind = "ring" if play == "ring" else ss.get("sound_style", "classic")
+        st.html(sound_html(sound_kind), unsafe_allow_javascript=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1728,6 +1841,8 @@ def main() -> None:
             log_out()
             st.rerun()
         touch_presence(me["id"])
+        st.session_state.sound_on = bool(me.get("sound_enabled", 1))
+        st.session_state.sound_style = me.get("sound_style", "classic")
         st.html(audio_helper_html(), unsafe_allow_javascript=True)
         render_sidebar(me)
         render_main(me)
