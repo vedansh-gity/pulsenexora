@@ -1268,6 +1268,8 @@ def render_sidebar(me: dict) -> None:
             st.session_state.side_view = "requests"
             st.rerun()
 
+        st.toggle("Notification sounds", value=True, key="sound_on")
+
         if view == "chats":
             query = st.text_input("Search contacts", key="contact_search",
                                   placeholder="Search contacts", label_visibility="collapsed")
@@ -1447,6 +1449,105 @@ def render_main(me: dict) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Notification sounds (generated in the browser with the Web Audio API)
+# ─────────────────────────────────────────────────────────────────────────────
+NOTIFY_REFRESH_SECONDS = 2
+
+_AUDIO_HELPER_JS = """
+(function(){
+  if (window.nxSound) return;
+  var ctx = null;
+  function getCtx(){
+    var C = window.AudioContext || window.webkitAudioContext;
+    if (!C) return null;
+    if (!ctx) ctx = new C();
+    if (ctx.state === "suspended") { try { ctx.resume(); } catch(e) {} }
+    return ctx;
+  }
+  function tone(c, freq, start, dur, vol){
+    var o = c.createOscillator(), g = c.createGain(), t = c.currentTime + start;
+    o.type = "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(c.destination); o.start(t); o.stop(t + dur + 0.05);
+  }
+  window.nxSound = function(kind){
+    try {
+      var c = getCtx(); if (!c) return;
+      if (kind === "ring") {
+        for (var i = 0; i < 3; i++) { tone(c, 740, i*1.1, .35, .2); tone(c, 988, i*1.1 + .4, .35, .2); }
+      } else {
+        tone(c, 880, 0, .14, .18); tone(c, 1320, .12, .24, .16);
+      }
+    } catch(e) {}
+  };
+  // browsers only allow sound after the person has interacted with the page
+  function unlock(){ getCtx(); }
+  document.addEventListener("click", unlock, {once: true});
+  document.addEventListener("keydown", unlock, {once: true});
+})();
+"""
+
+
+def audio_helper_html() -> str:
+    return f"<script>{_AUDIO_HELPER_JS}</script>"
+
+
+def sound_html(kind: str) -> str:
+    # The nonce makes every emission unique so the browser runs it again.
+    return f"<script>/*nx-sound:{kind}:{time.time_ns()}*/{_AUDIO_HELPER_JS}window.nxSound('{kind}');</script>"
+
+
+def incoming_events(me: int):
+    """Newest message id sent *to* me, plus calls started by contacts."""
+    with db() as cn:
+        newest = cn.execute(
+            "SELECT COALESCE(MAX(m.id), 0) FROM messages m "
+            "JOIN conversations cv ON cv.id = m.conversation_id "
+            "JOIN friendships f ON f.user_a_id = cv.user_a_id AND f.user_b_id = cv.user_b_id "
+            "WHERE m.sender_id <> ? AND (cv.user_a_id = ? OR cv.user_b_id = ?)",
+            (me, me, me),
+        ).fetchone()[0]
+        calls = cn.execute(
+            "SELECT cv.id, cv.call_started_by, cv.call_started_at FROM conversations cv "
+            "JOIN friendships f ON f.user_a_id = cv.user_a_id AND f.user_b_id = cv.user_b_id "
+            "WHERE (cv.user_a_id = ? OR cv.user_b_id = ?) "
+            "AND cv.call_started_by IS NOT NULL AND cv.call_started_by <> ?",
+            (me, me, me),
+        ).fetchall()
+    return newest, [dict(r) for r in calls]
+
+
+def notifier_body(me_id: int) -> None:
+    """Plays a ping for new messages and a ring for incoming calls (fragment)."""
+    ss = st.session_state
+    newest, calls = incoming_events(me_id)
+    play = None
+
+    previous = ss.get("_notif_msg_id")
+    if previous is None:
+        ss["_notif_msg_id"] = newest           # first run after login: no sound for old messages
+    else:
+        if newest > previous:
+            play = "ping"
+        ss["_notif_msg_id"] = max(previous, newest)
+
+    rung = ss.setdefault("_rung_calls", set())
+    for call in calls:
+        key = (call["id"], call["call_started_at"])
+        if key in rung:
+            continue
+        rung.add(key)
+        if active_call(call) and ss.get("in_call") != call["id"] and previous is not None:
+            play = "ring"
+        # (previous is None: a call that was already running at login is not rung)
+
+    if play and ss.get("sound_on", True):
+        st.html(sound_html(play), unsafe_allow_javascript=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1469,8 +1570,10 @@ def main() -> None:
             log_out()
             st.rerun()
         touch_presence(me["id"])
+        st.html(audio_helper_html(), unsafe_allow_javascript=True)
         render_sidebar(me)
         render_main(me)
+        st.fragment(notifier_body, run_every=NOTIFY_REFRESH_SECONDS)(me["id"])
     except sqlite3.Error as exc:
         st.error(f"Database error: {exc}. Please try again.")
 
