@@ -1,3 +1,21 @@
+I inspected your `app (6).py` file (`nexora_chat.db` with `users`, `user_settings`, `friend_requests`, `friendships`, `conversations`, `messages`, and `message_attachments`, plus VDO.Ninja video calls, media attachments, voice recording, and long-text messaging).
+
+### Why `no such table: user_settings` Occurred & What Was Updated
+
+* **Schema & Migration Guard:** In your uploaded file, `user_settings` was only created inside `_init_once(str(DB_PATH))` (cached via `@st.cache_resource`) and `init_schema()`. If an earlier cached initialization ran before a database/table change or if columns were missing, a query could hit a missing table or column. I added a schema/migration helper (`ensure_database_ready()`) that runs `init_schema()` and inspects `PRAGMA table_info(user_settings)` to safely add `theme_mode`, `message_preview`, and `enter_to_send` without ever deleting, resetting, or overwriting `nexora_chat.db` or existing data.
+* **Complete Settings Page (`render_settings`):**
+* **Profile:** Upload PNG, JPG, JPEG, and WEBP images (up to 5 MB), preview before saving, save permanently to SQLite (`user_settings.profile_picture` and `profile_mime`), remove the picture, and render profile avatars across the sidebar, contacts, requests, and chat header.
+* **Notifications:** Toggle notification sounds on/off and choose between **Classic**, **Soft**, and **Chime**, persisted per user in SQLite and enforced in `notifier_body` so no sound plays when disabled.
+* **Account:** Displays display name, `@username`, Pulse ID, and last-seen info, with a **Log out** button that clears session state without deleting the user account or chat history.
+* **General:** Persists **Appearance** (`Dark` / `Light`), **Message previews** (`message_preview`), and **Send shortcut** (`enter_to_send`) per user in `user_settings`.
+
+
+
+### File to Replace on GitHub
+
+Replace **`app.py`** in your GitHub repository with the complete file below (keeping your existing `requirements.txt` and any existing `nexora_chat.db` untouched), then push to redeploy on Streamlit Community Cloud. *(Note: I did not run a live Streamlit server or browser session here, so runtime/audio playback was not executed in a live browser.)*
+
+```python
 """
 NEXORA PULSE — your digital universe.
 
@@ -41,9 +59,18 @@ MAX_DISPLAY_NAME = 40
 MAX_MESSAGE_LEN = 1_000_000  # supports very long pasted messages
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB per attachment
+MAX_AVATAR_BYTES = 5 * 1024 * 1024       # 5 MB per profile picture
+ALLOWED_AVATAR_TYPES = ["png", "jpg", "jpeg", "webp"]
+ALLOWED_MEDIA_TYPES = [
+    "png", "jpg", "jpeg", "gif", "webp",
+    "mp3", "wav", "m4a", "ogg", "aac",
+    "mp4", "mov", "webm", "m4v",
+]
+
 PAGE_SIZE = 150                 # messages loaded per conversation view
 CHAT_REFRESH_SECONDS = 2        # live message refresh
 SIDEBAR_REFRESH_SECONDS = 3     # contact list / previews / unread refresh
+NOTIFY_REFRESH_SECONDS = 2      # notification sound check interval
 ONLINE_WINDOW_SECONDS = 30      # seen within this window == "online"
 PRESENCE_THROTTLE_SECONDS = 8
 CALL_TTL = timedelta(hours=3)   # a "call in progress" marker expires after this
@@ -143,7 +170,10 @@ CREATE TABLE IF NOT EXISTS user_settings (
     profile_picture  BLOB,
     profile_mime     TEXT,
     sound_enabled    INTEGER NOT NULL DEFAULT 1,
-    sound_style      TEXT NOT NULL DEFAULT 'classic'
+    sound_style      TEXT NOT NULL DEFAULT 'classic',
+    theme_mode       TEXT NOT NULL DEFAULT 'dark',
+    message_preview  INTEGER NOT NULL DEFAULT 1,
+    enter_to_send    INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS friend_requests (
@@ -203,6 +233,16 @@ CREATE INDEX IF NOT EXISTS idx_requests_receiver  ON friend_requests (receiver_i
 CREATE INDEX IF NOT EXISTS idx_requests_sender    ON friend_requests (sender_id, status);
 """
 
+USER_SETTINGS_COLUMNS: list[tuple[str, str]] = [
+    ("profile_picture", "BLOB"),
+    ("profile_mime", "TEXT"),
+    ("sound_enabled", "INTEGER NOT NULL DEFAULT 1"),
+    ("sound_style", "TEXT NOT NULL DEFAULT 'classic'"),
+    ("theme_mode", "TEXT NOT NULL DEFAULT 'dark'"),
+    ("message_preview", "INTEGER NOT NULL DEFAULT 1"),
+    ("enter_to_send", "INTEGER NOT NULL DEFAULT 1"),
+]
+
 
 @contextmanager
 def db(write: bool = False):
@@ -233,20 +273,46 @@ def db(write: bool = False):
         conn.close()
 
 
+def _ensure_user_settings_schema(conn: sqlite3.Connection) -> None:
+    """Create user_settings if missing and add any missing columns safely."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id          INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            profile_picture  BLOB,
+            profile_mime     TEXT,
+            sound_enabled    INTEGER NOT NULL DEFAULT 1,
+            sound_style      TEXT NOT NULL DEFAULT 'classic',
+            theme_mode       TEXT NOT NULL DEFAULT 'dark',
+            message_preview  INTEGER NOT NULL DEFAULT 1,
+            enter_to_send    INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    existing_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(user_settings)").fetchall()
+    }
+    for col_name, col_def in USER_SETTINGS_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE user_settings ADD COLUMN {col_name} {col_def}")
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_settings (user_id)
+        SELECT id FROM users
+        """
+    )
+
+
 def init_schema() -> None:
-    """Create nexora_chat.db and every table (idempotent)."""
+    """Create nexora_chat.db and every table (idempotent, non-destructive)."""
     conn = sqlite3.connect(str(DB_PATH), timeout=15)
+    conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)
-        # Idempotent settings migration for databases created by older app versions.
-        conn.execute("""CREATE TABLE IF NOT EXISTS user_settings (
-            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-            profile_picture BLOB, profile_mime TEXT,
-            sound_enabled INTEGER NOT NULL DEFAULT 1,
-            sound_style TEXT NOT NULL DEFAULT 'classic'
-        )""")
+        _ensure_user_settings_schema(conn)
+
         # Upgrade older databases whose messages were limited to 2,000 chars.
         sql_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
@@ -255,7 +321,8 @@ def init_schema() -> None:
         if "BETWEEN 1 AND 2000" in table_sql:
             conn.execute("PRAGMA foreign_keys = OFF")
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("""
+            conn.execute(
+                """
                 CREATE TABLE messages_new (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -264,14 +331,19 @@ def init_schema() -> None:
                     created_at TEXT NOT NULL,
                     read_at TEXT
                 )
-            """)
-            conn.execute("""
+                """
+            )
+            conn.execute(
+                """
                 INSERT INTO messages_new (id, conversation_id, sender_id, body, created_at, read_at)
                 SELECT id, conversation_id, sender_id, body, created_at, read_at FROM messages
-            """)
+                """
+            )
             conn.execute("DROP TABLE messages")
             conn.execute("ALTER TABLE messages_new RENAME TO messages")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, id)"
+            )
             conn.commit()
             conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
@@ -280,9 +352,31 @@ def init_schema() -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def _init_once(path: str) -> bool:
+def _init_once(path: str, schema_rev: int = 2) -> bool:
     init_schema()
     return True
+
+
+def ensure_database_ready() -> None:
+    """Guarantees schema and user_settings exist before any database operation."""
+    _init_once(str(DB_PATH))
+    with db() as c:
+        table_row = c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='user_settings'"
+        ).fetchone()
+    if table_row is None:
+        init_schema()
+
+
+def ensure_user_settings(user_id: int) -> None:
+    """Ensure a settings row exists for user_id without modifying existing values."""
+    ensure_database_ready()
+    with db(write=True) as c:
+        _ensure_user_settings_schema(c)
+        c.execute(
+            "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)",
+            (user_id,),
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -336,14 +430,30 @@ def normalize_pulse(value: str) -> str:
     return re.sub(r"\s+", "", (value or "")).upper()
 
 
+def resolve_avatar_mime(file_name: str | None, mime_type: str | None) -> str:
+    ext = Path(file_name or "").suffix.lower()
+    by_ext = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    if ext in by_ext:
+        return by_ext[ext]
+    if mime_type in {"image/png", "image/jpeg", "image/webp"}:
+        return mime_type
+    return "image/png"
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Accounts
+# Accounts & Settings
 # ─────────────────────────────────────────────────────────────────────────────
-USER_COLUMNS = "id, username, display_name, pulse_id, last_seen"
+USER_COLUMNS = "u.id, u.username, u.display_name, u.pulse_id, u.last_seen"
 
 
 def register_user(username: str, display_name: str, password: str, confirm: str):
     """Returns (ok, message, user_id)."""
+    ensure_database_ready()
     uname = (username or "").strip().lower()
     dname = clean_display_name(display_name)
     if not USERNAME_RE.match(uname):
@@ -367,7 +477,9 @@ def register_user(username: str, display_name: str, password: str, confirm: str)
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (uname, dname, pulse, pw_hash, ts(), ts()),
                 )
-                return True, "Account created.", cur.lastrowid
+                uid = cur.lastrowid
+                c.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (uid,))
+                return True, "Account created.", uid
         except sqlite3.IntegrityError as exc:
             if "users.username" in str(exc):
                 return False, "That username is already taken.", None
@@ -376,6 +488,7 @@ def register_user(username: str, display_name: str, password: str, confirm: str)
 
 
 def authenticate(username: str, password: str):
+    ensure_database_ready()
     uname = (username or "").strip().lower()
     with db() as c:
         row = c.execute(
@@ -386,49 +499,91 @@ def authenticate(username: str, password: str):
         return None
     if not verify_password(password or "", row["password_hash"]):
         return None
+    ensure_user_settings(row["id"])
     return row["id"]
 
 
 def get_user(user_id: int | None):
     if user_id is None:
         return None
+    ensure_user_settings(user_id)
     with db() as c:
         row = c.execute(
             f"SELECT {USER_COLUMNS}, s.profile_picture, s.profile_mime, "
             "COALESCE(s.sound_enabled, 1) AS sound_enabled, "
-            "COALESCE(s.sound_style, 'classic') AS sound_style "
-            "FROM users u LEFT JOIN user_settings s ON s.user_id=u.id WHERE u.id = ?",
+            "COALESCE(s.sound_style, 'classic') AS sound_style, "
+            "COALESCE(s.theme_mode, 'dark') AS theme_mode, "
+            "COALESCE(s.message_preview, 1) AS message_preview, "
+            "COALESCE(s.enter_to_send, 1) AS enter_to_send "
+            "FROM users u LEFT JOIN user_settings s ON s.user_id = u.id WHERE u.id = ?",
             (user_id,),
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    data = dict(row)
+    if data["sound_style"] not in {"classic", "soft", "chime"}:
+        data["sound_style"] = "classic"
+    if data["theme_mode"] not in {"dark", "light"}:
+        data["theme_mode"] = "dark"
+    return data
 
 
-def save_user_settings(user_id: int, sound_enabled: bool, sound_style: str,
-                       profile_picture: bytes | None = None, profile_mime: str | None = None,
-                       update_picture: bool = False) -> None:
-    sound_style = sound_style if sound_style in {"classic", "soft", "chime"} else "classic"
+def save_user_settings(
+    user_id: int,
+    sound_enabled: bool,
+    sound_style: str,
+    theme_mode: str = "dark",
+    message_preview: bool = True,
+    enter_to_send: bool = True,
+    profile_picture: bytes | None = None,
+    profile_mime: str | None = None,
+    update_picture: bool = False,
+) -> None:
+    ensure_user_settings(user_id)
+    clean_style = sound_style if sound_style in {"classic", "soft", "chime"} else "classic"
+    clean_theme = theme_mode if theme_mode in {"dark", "light"} else "dark"
     with db(write=True) as c:
         c.execute(
-            "INSERT INTO user_settings (user_id, sound_enabled, sound_style) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET sound_enabled=excluded.sound_enabled, sound_style=excluded.sound_style",
-            (user_id, int(bool(sound_enabled)), sound_style),
+            "INSERT INTO user_settings ("
+            "  user_id, sound_enabled, sound_style, theme_mode, message_preview, enter_to_send"
+            ") VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "  sound_enabled = excluded.sound_enabled, "
+            "  sound_style = excluded.sound_style, "
+            "  theme_mode = excluded.theme_mode, "
+            "  message_preview = excluded.message_preview, "
+            "  enter_to_send = excluded.enter_to_send",
+            (
+                user_id,
+                int(bool(sound_enabled)),
+                clean_style,
+                clean_theme,
+                int(bool(message_preview)),
+                int(bool(enter_to_send)),
+            ),
         )
         if update_picture:
             c.execute(
-                "UPDATE user_settings SET profile_picture=?, profile_mime=? WHERE user_id=?",
-                (profile_picture, profile_mime, user_id),
+                "UPDATE user_settings SET profile_picture = ?, profile_mime = ? WHERE user_id = ?",
+                (
+                    sqlite3.Binary(profile_picture) if profile_picture is not None else None,
+                    profile_mime if profile_picture is not None else None,
+                    user_id,
+                ),
             )
 
 
 def find_user_by_pulse(pulse: str):
+    ensure_database_ready()
     with db() as c:
         row = c.execute(
-            f"SELECT {USER_COLUMNS} FROM users WHERE pulse_id = ?", (normalize_pulse(pulse),)
+            f"SELECT {USER_COLUMNS} FROM users u WHERE u.pulse_id = ?", (normalize_pulse(pulse),)
         ).fetchone()
     return dict(row) if row else None
 
 
 def update_display_name(user_id: int, name: str):
+    ensure_database_ready()
     dname = clean_display_name(name)
     if not dname or len(dname) > MAX_DISPLAY_NAME:
         return False, f"Display name must be 1–{MAX_DISPLAY_NAME} characters."
@@ -442,6 +597,7 @@ def touch_presence(user_id: int, force: bool = False) -> None:
     if not force and now - st.session_state.get("_last_touch", 0.0) < PRESENCE_THROTTLE_SECONDS:
         return
     st.session_state["_last_touch"] = now
+    ensure_database_ready()
     with db(write=True) as c:
         c.execute("UPDATE users SET last_seen = ? WHERE id = ?", (ts(), user_id))
 
@@ -479,6 +635,7 @@ def relation(me: int, other: int) -> str:
     """'self' | 'friends' | 'sent' | 'received' | 'none'"""
     if me == other:
         return "self"
+    ensure_database_ready()
     with db() as c:
         if _are_friends(c, me, other):
             return "friends"
@@ -497,6 +654,7 @@ def relation(me: int, other: int) -> str:
 
 def send_friend_request(me: int, target: int):
     """Returns (ok, message)."""
+    ensure_database_ready()
     if me == target:
         return False, "That Pulse ID is your own."
     with db(write=True) as c:
@@ -508,7 +666,7 @@ def send_friend_request(me: int, target: int):
             "SELECT id FROM friend_requests WHERE sender_id=? AND receiver_id=? AND status='pending'",
             (target, me),
         ).fetchone()
-        if incoming:  # they already asked us: connect right away
+        if incoming:
             c.execute(
                 "UPDATE friend_requests SET status='accepted', responded_at=? WHERE id=?",
                 (ts(), incoming["id"]),
@@ -521,7 +679,7 @@ def send_friend_request(me: int, target: int):
         ).fetchone()
         if existing and existing["status"] == "pending":
             return False, "Friend request already sent."
-        if existing:  # previously declined / accepted-then-removed: ask again
+        if existing:
             c.execute(
                 "UPDATE friend_requests SET status='pending', created_at=?, responded_at=NULL WHERE id=?",
                 (ts(), existing["id"]),
@@ -536,6 +694,7 @@ def send_friend_request(me: int, target: int):
 
 
 def respond_to_request(me: int, request_id: int, accept: bool):
+    ensure_database_ready()
     with db(write=True) as c:
         req = c.execute(
             "SELECT id, sender_id FROM friend_requests "
@@ -554,6 +713,7 @@ def respond_to_request(me: int, request_id: int, accept: bool):
 
 
 def cancel_request(me: int, request_id: int):
+    ensure_database_ready()
     with db(write=True) as c:
         cur = c.execute(
             "DELETE FROM friend_requests WHERE id=? AND sender_id=? AND status='pending'",
@@ -564,6 +724,7 @@ def cancel_request(me: int, request_id: int):
 
 def remove_contact(me: int, other: int):
     """Ends the friendship. Chat history is kept and returns if you reconnect."""
+    ensure_database_ready()
     lo, hi = _pair(me, other)
     with db(write=True) as c:
         c.execute("DELETE FROM friendships WHERE user_a_id=? AND user_b_id=?", (lo, hi))
@@ -580,6 +741,7 @@ def remove_contact(me: int, other: int):
 
 
 def pending_incoming_count(me: int) -> int:
+    ensure_database_ready()
     with db() as c:
         return c.execute(
             "SELECT COUNT(*) FROM friend_requests WHERE receiver_id=? AND status='pending'", (me,)
@@ -587,16 +749,23 @@ def pending_incoming_count(me: int) -> int:
 
 
 def list_requests(me: int):
+    ensure_database_ready()
     with db() as c:
         incoming = c.execute(
-            "SELECT r.id, u.id AS user_id, u.display_name, u.username FROM friend_requests r "
+            "SELECT r.id, u.id AS user_id, u.display_name, u.username, "
+            "s.profile_picture, s.profile_mime "
+            "FROM friend_requests r "
             "JOIN users u ON u.id = r.sender_id "
+            "LEFT JOIN user_settings s ON s.user_id = u.id "
             "WHERE r.receiver_id=? AND r.status='pending' ORDER BY r.id DESC",
             (me,),
         ).fetchall()
         outgoing = c.execute(
-            "SELECT r.id, u.id AS user_id, u.display_name, u.username FROM friend_requests r "
+            "SELECT r.id, u.id AS user_id, u.display_name, u.username, "
+            "s.profile_picture, s.profile_mime "
+            "FROM friend_requests r "
             "JOIN users u ON u.id = r.receiver_id "
+            "LEFT JOIN user_settings s ON s.user_id = u.id "
             "WHERE r.sender_id=? AND r.status='pending' ORDER BY r.id DESC",
             (me,),
         ).fetchall()
@@ -608,8 +777,10 @@ def _like_escape(value: str) -> str:
 
 
 def list_contacts(me: int, query: str = ""):
+    ensure_database_ready()
     sql = """
     SELECT u.id, u.display_name, u.username, u.last_seen,
+           s.profile_picture, s.profile_mime,
            c.id AS conv_id, c.call_started_by, c.call_started_at,
            (SELECT m.body       FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_body,
            (SELECT m.created_at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_at,
@@ -619,6 +790,7 @@ def list_contacts(me: int, query: str = ""):
              WHERE m.conversation_id = c.id AND m.sender_id <> :me AND m.read_at IS NULL) AS unread
     FROM friendships f
     JOIN users u ON u.id = CASE WHEN f.user_a_id = :me THEN f.user_b_id ELSE f.user_a_id END
+    LEFT JOIN user_settings s ON s.user_id = u.id
     JOIN conversations c ON c.user_a_id = f.user_a_id AND c.user_b_id = f.user_b_id
     WHERE (f.user_a_id = :me OR f.user_b_id = :me)
     """
@@ -639,6 +811,7 @@ def list_contacts(me: int, query: str = ""):
 
 def get_conversation(me: int, other: int):
     """The direct conversation between two *accepted friends*, else None."""
+    ensure_database_ready()
     lo, hi = _pair(me, other)
     with db() as c:
         if not _are_friends(c, me, other):
@@ -651,6 +824,7 @@ def get_conversation(me: int, other: int):
 
 def send_message(me: int, conv_id: int, body: str):
     """Returns (ok, message). Only friends who belong to the conversation may send."""
+    ensure_database_ready()
     text = clean_message(body)
     if not text:
         return False, "Type a message first."
@@ -674,6 +848,7 @@ def send_message(me: int, conv_id: int, body: str):
 
 def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data: bytes):
     """Store an image, audio, or video attachment in SQLite."""
+    ensure_database_ready()
     if not data:
         return False, "The selected file is empty."
     if len(data) > MAX_ATTACHMENT_BYTES:
@@ -713,7 +888,8 @@ def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data:
 def ensure_attachment_schema() -> None:
     """Create the attachment table even when Streamlit reuses a cached init."""
     with db(write=True) as c:
-        c.execute("""
+        c.execute(
+            """
             CREATE TABLE IF NOT EXISTS message_attachments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id INTEGER NOT NULL UNIQUE
@@ -723,12 +899,14 @@ def ensure_attachment_schema() -> None:
                 file_data BLOB NOT NULL,
                 file_size INTEGER NOT NULL
             )
-        """)
+            """
+        )
 
 
 def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
-    ensure_attachment_schema()
     """Returns (messages oldest->newest, total_count). Empty for non-participants."""
+    ensure_database_ready()
+    ensure_attachment_schema()
     with db() as c:
         conv = c.execute(
             "SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?)",
@@ -751,6 +929,7 @@ def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
 
 
 def mark_read(me: int, conv_id: int) -> None:
+    ensure_database_ready()
     with db(write=True) as c:
         c.execute(
             "UPDATE messages SET read_at=? WHERE conversation_id=? AND sender_id<>? AND read_at IS NULL "
@@ -764,11 +943,7 @@ def mark_read(me: int, conv_id: int) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def vdo_url(conv: dict, display_name: str) -> str:
-    """Documented VDO.Ninja URL parameters only: room, password, label.
-
-    The room and password come from the conversation row, so both participants
-    always join the same private room.
-    """
+    """Documented VDO.Ninja URL parameters only: room, password, label."""
     return (
         f"{VDO_BASE}?room={conv['vdo_room']}"
         f"&password={conv['vdo_password']}"
@@ -777,6 +952,7 @@ def vdo_url(conv: dict, display_name: str) -> str:
 
 
 def start_call(me: int, conv_id: int) -> bool:
+    ensure_database_ready()
     with db(write=True) as c:
         conv = c.execute(
             "SELECT user_a_id, user_b_id FROM conversations WHERE id=?", (conv_id,)
@@ -794,6 +970,7 @@ def start_call(me: int, conv_id: int) -> bool:
 
 
 def end_call(me: int, conv_id: int) -> None:
+    ensure_database_ready()
     with db(write=True) as c:
         c.execute(
             "UPDATE conversations SET call_started_by=NULL, call_started_at=NULL "
@@ -820,7 +997,7 @@ def esc(value) -> str:
 
 
 def initials(name: str) -> str:
-    parts = [p for p in re.split(r"\s+", name.strip()) if p]
+    parts = [p for p in re.split(r"\s+", (name or "").strip()) if p]
     if not parts:
         return "?"
     if len(parts) == 1:
@@ -844,9 +1021,11 @@ def profile_avatar_html(user: dict, size: int = 46, online: bool | None = None) 
     if picture:
         encoded = base64.b64encode(picture).decode("ascii")
         dot = f'<i class="nx-dot {"on" if online else "off"}"></i>' if online is not None else ""
-        return (f'<div class="nx-av" style="--sz:{size}px;background-image:url(data:{esc(mime)};base64,{encoded});'
-                'background-size:cover;background-position:center;color:transparent">'
-                f'&nbsp;{dot}</div>')
+        return (
+            f'<div class="nx-av" style="--sz:{size}px;background-image:url(data:{esc(mime)};base64,{encoded});'
+            'background-size:cover;background-position:center;color:transparent">'
+            f"&nbsp;{dot}</div>"
+        )
     return avatar_html(user.get("display_name", "?"), user.get("id", 0), size, online)
 
 
@@ -889,11 +1068,9 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
     today = to_local(utcnow(), offset).date()
     chunks: list[str] = []
     last_day = None
-    shown = 0
     for m in messages:
         if q and q.lower() not in m["body"].lower():
             continue
-        shown += 1
         local = to_local(parse_ts(m["created_at"]), offset)
         if local.date() != last_day:
             chunks.append(f'<div class="nx-day"><span>{esc(day_label(local.date(), today))}</span></div>')
@@ -935,36 +1112,17 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
 # ─────────────────────────────────────────────────────────────────────────────
 # Styling
 # ─────────────────────────────────────────────────────────────────────────────
-CSS = """
+BASE_CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&display=swap');
 
-:root{
-  --nx-bg:#090D18; --nx-bg2:#10182A; --nx-blue:#4285FF; --nx-violet:#8B5CF6; --nx-text:#F4F6FF;
-  --nx-muted:rgba(244,246,255,.58); --nx-line:rgba(255,255,255,.08);
-  --nx-glass:rgba(16,24,42,.66);
-  --nx-grad:linear-gradient(135deg,#4285FF 0%,#8B5CF6 100%);
-}
 html,body,[data-testid="stApp"],button,input,textarea{
   font-family:'Sora','Segoe UI',system-ui,-apple-system,sans-serif !important;
-}
-[data-testid="stApp"]{
-  background:
-    radial-gradient(900px 520px at 88% -8%, rgba(139,92,246,.22), transparent 60%),
-    radial-gradient(820px 520px at -8% 108%, rgba(66,133,255,.18), transparent 60%),
-    #090D18;
-  color:var(--nx-text);
 }
 [data-testid="stHeader"]{background:transparent;}
 [data-testid="stToolbar"], footer, #MainMenu{visibility:hidden;}
 [data-testid="stMainBlockContainer"], .block-container{
   max-width:1120px; padding:1rem 1.6rem 6.5rem;
-}
-
-/* ── Sidebar ───────────────────────────────────────────── */
-[data-testid="stSidebar"]{
-  background:rgba(12,18,34,.82); backdrop-filter:blur(22px);
-  border-right:1px solid var(--nx-line);
 }
 @media (min-width: 900px){
   [data-testid="stSidebar"]{min-width:350px !important; max-width:350px !important;}
@@ -975,27 +1133,24 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-brand{display:flex;align-items:center;gap:12px;padding:6px 4px 4px;}
 .nx-logo{position:relative;width:36px;height:36px;border-radius:50%;
   background:conic-gradient(from 210deg,#4285FF,#8B5CF6,#4285FF);flex:none;}
-.nx-logo::after{content:"";position:absolute;inset:7px;border-radius:50%;background:#0C1222;}
 .nx-logo::before{content:"";position:absolute;width:8px;height:8px;border-radius:50%;
   background:#F4F6FF;top:-1px;right:3px;z-index:2;box-shadow:0 0 12px #8B5CF6;}
 .nx-wordmark{font-weight:700;font-size:1.1rem;letter-spacing:.12em;line-height:1.1;
   background:var(--nx-grad);-webkit-background-clip:text;background-clip:text;color:transparent;}
 .nx-tag{font-size:.72rem;color:var(--nx-muted);margin-top:2px;}
 
-/* avatars */
 .nx-av{position:relative;flex:none;width:var(--sz,46px);height:var(--sz,46px);border-radius:50%;
   display:flex;align-items:center;justify-content:center;font-weight:600;
   font-size:calc(var(--sz,46px) * .36);color:#fff;
   background:linear-gradient(135deg,var(--g1),var(--g2));
   box-shadow:0 4px 14px rgba(66,133,255,.25);}
 .nx-dot{position:absolute;right:-1px;bottom:-1px;width:12px;height:12px;border-radius:50%;
-  border:2px solid #0C1222;background:#5b6478;}
+  border:2px solid var(--nx-bg);background:#5b6478;}
 .nx-dot.on{background:#34D399;box-shadow:0 0 8px rgba(52,211,153,.7);}
 
-/* contact rows: HTML card followed by a normal, visible button */
 [class*="st-key-contact"]{border-radius:16px;gap:.1rem !important;padding-bottom:6px;
   transition:background .16s ease;}
-[class*="st-key-contact"]:hover{background:rgba(255,255,255,.055);}
+[class*="st-key-contact"]:hover{background:rgba(139,92,246,.09);}
 [class*="st-key-contactsel_"]{
   background:linear-gradient(135deg,rgba(66,133,255,.20),rgba(139,92,246,.20));
   box-shadow:inset 0 0 0 1px rgba(139,92,246,.38);}
@@ -1008,29 +1163,22 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-prev{font-size:.8rem;color:var(--nx-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .nx-prev.live{color:#34D399;font-weight:500;}
 .nx-badge{flex:none;min-width:20px;height:20px;padding:0 6px;border-radius:10px;background:var(--nx-grad);
-  font-size:.7rem;font-weight:600;display:flex;align-items:center;justify-content:center;}
+  font-size:.7rem;font-weight:600;color:#fff;display:flex;align-items:center;justify-content:center;}
 .nx-empty-side{padding:22px 10px;text-align:center;color:var(--nx-muted);font-size:.85rem;line-height:1.6;}
 
-/* ── Buttons & inputs ─────────────────────────────────── */
 .stButton > button, [data-testid="stFormSubmitButton"] button, [data-testid="stPopover"] > div > button{
-  border-radius:12px;border:1px solid var(--nx-line);background:rgba(255,255,255,.05);
-  color:var(--nx-text);transition:background .16s ease, border-color .16s ease, transform .16s ease;}
+  border-radius:12px;border:1px solid var(--nx-line);
+  transition:background .16s ease, border-color .16s ease, transform .16s ease;}
 .stButton > button:hover, [data-testid="stFormSubmitButton"] button:hover, [data-testid="stPopover"] > div > button:hover{
-  border-color:rgba(139,92,246,.6);background:rgba(139,92,246,.14);color:#fff;transform:translateY(-1px);}
+  border-color:rgba(139,92,246,.6);transform:translateY(-1px);}
 .stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]{
-  background:var(--nx-grad);border:none;color:#fff;font-weight:600;
+  background:var(--nx-grad);border:none;color:#fff !important;font-weight:600;
   box-shadow:0 6px 20px rgba(88,101,255,.35);}
-.stButton > button[kind="primary"]:hover, [data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:hover{
-  filter:brightness(1.1);background:var(--nx-grad);}
-[data-testid="stTextInput"] input{
-  border-radius:12px;background:rgba(255,255,255,.05);border:1px solid var(--nx-line);color:var(--nx-text);}
-[data-testid="stTextInput"] input:focus{border-color:var(--nx-blue);box-shadow:0 0 0 1px var(--nx-blue);}
-[data-testid="stTextInput"] > div > div{border-radius:12px;background:transparent;}
-[data-testid="stForm"]{border:1px solid var(--nx-line);border-radius:16px;background:rgba(255,255,255,.025);}
+[data-testid="stTextInput"] input{border-radius:12px;}
+[data-testid="stForm"]{border:1px solid var(--nx-line);border-radius:16px;}
 [data-baseweb="tab-list"]{gap:6px;}
 [data-baseweb="tab-highlight"]{background:var(--nx-grad) !important;height:3px;border-radius:3px;}
 
-/* ── Chat header ──────────────────────────────────────── */
 .st-key-chathead{background:var(--nx-glass);backdrop-filter:blur(18px);
   border:1px solid var(--nx-line);border-radius:18px;padding:.5rem .9rem;margin-bottom:.35rem;}
 .nx-head{display:flex;align-items:center;gap:12px;}
@@ -1038,17 +1186,15 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-status{font-size:.76rem;color:var(--nx-muted);}
 .nx-status.on{color:#34D399;}
 
-/* ── Chat window ──────────────────────────────────────── */
 .nx-chat{display:flex;flex-direction:column-reverse;gap:6px;overflow-y:auto;
   height:calc(100vh - 245px);min-height:280px;padding:18px 16px;border-radius:20px;
-  background:rgba(16,24,42,.5);border:1px solid var(--nx-line);}
+  background:var(--nx-glass);border:1px solid var(--nx-line);}
 .nx-chat > *{flex-shrink:0;}
 .nx-row{display:flex;}
 .nx-row.out{justify-content:flex-end;}
 .nx-bubble{max-width:min(72%,560px);padding:8px 12px 6px;border-radius:16px;word-wrap:break-word;
   overflow-wrap:anywhere;line-height:1.45;font-size:.93rem;}
-.nx-row.in .nx-bubble{background:#18223A;border:1px solid var(--nx-line);border-bottom-left-radius:4px;}
-.nx-row.out .nx-bubble{background:var(--nx-grad);border-bottom-right-radius:4px;
+.nx-row.out .nx-bubble{background:var(--nx-grad);color:#fff;border-bottom-right-radius:4px;
   box-shadow:0 6px 20px rgba(88,101,255,.28);}
 .nx-meta{display:flex;justify-content:flex-end;align-items:center;gap:5px;
   font-size:.66rem;opacity:.72;margin-top:2px;}
@@ -1061,25 +1207,21 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-text mark{background:rgba(255,214,102,.9);color:#10182A;border-radius:4px;padding:0 2px;}
 .nx-day{display:flex;justify-content:center;margin:10px 0 4px;}
 .nx-day span{font-size:.72rem;padding:4px 12px;border-radius:999px;
-  background:rgba(255,255,255,.06);border:1px solid var(--nx-line);color:var(--nx-muted);}
+  background:rgba(139,92,246,.12);border:1px solid var(--nx-line);color:var(--nx-muted);}
 .nx-empty{margin:auto;color:var(--nx-muted);font-size:.9rem;}
 
-/* call banner */
 .nx-call{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:14px;margin-bottom:6px;
   background:linear-gradient(135deg,rgba(52,211,153,.16),rgba(66,133,255,.16));
   border:1px solid rgba(52,211,153,.4);font-size:.88rem;}
 
-/* ── Composer ─────────────────────────────────────────── */
 [data-testid="stBottom"], [data-testid="stBottom"] > div{background:transparent !important;}
 [data-testid="stChatInput"]{border-radius:18px;background:var(--nx-glass);backdrop-filter:blur(18px);
   border:1px solid var(--nx-line);}
 [data-testid="stChatInput"]:focus-within{border-color:var(--nx-violet);box-shadow:0 0 0 1px var(--nx-violet);}
-[data-testid="stChatInput"] textarea{color:var(--nx-text);}
 [data-testid="stChatInput"] button{background:var(--nx-grad);color:#fff;border-radius:12px;}
 
-/* ── Auth + empty states ──────────────────────────────── */
 .st-key-authcard{background:var(--nx-glass);backdrop-filter:blur(22px);border:1px solid var(--nx-line);
-  border-radius:24px;padding:1.4rem 1.5rem 1.2rem;box-shadow:0 30px 80px rgba(0,0,0,.45);}
+  border-radius:24px;padding:1.4rem 1.5rem 1.2rem;}
 .nx-hero{text-align:center;padding:2.4rem 0 1.2rem;}
 .nx-hero .nx-wordmark{font-size:1.9rem;letter-spacing:.14em;}
 .nx-hero .nx-tag{font-size:.95rem;margin-top:8px;}
@@ -1088,39 +1230,8 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-welcome h3{margin:10px 0 6px;font-weight:600;}
 .nx-welcome p{color:var(--nx-muted);font-size:.9rem;line-height:1.6;margin:0;}
 .nx-card{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:14px;
-  background:rgba(255,255,255,.04);border:1px solid var(--nx-line);}
+  background:var(--nx-card);border:1px solid var(--nx-line);}
 .nx-card .nx-sub{font-size:.76rem;color:var(--nx-muted);}
-
-/* ── Force the dark palette even when Streamlit starts in its light theme ── */
-html{color-scheme:dark;}
-[data-testid="stApp"], [data-testid="stSidebar"], [data-testid="stSidebarContent"]{color:var(--nx-text);}
-.nx-card, .nx-contact, .nx-head, .nx-welcome, .nx-call, .nx-hero{color:var(--nx-text);}
-[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, [data-testid="stCheckbox"] p,
-[data-testid="stMarkdownContainer"] p, [data-testid="stMarkdownContainer"] li,
-[data-testid="stMarkdownContainer"] strong, [data-testid="stApp"] h1, [data-testid="stApp"] h2,
-[data-testid="stApp"] h3, [data-baseweb="tab"] p, [data-baseweb="tab"] button{color:var(--nx-text) !important;}
-[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p{color:var(--nx-muted) !important;}
-.nx-tag, .nx-sub, .nx-time, .nx-prev, .nx-status{color:var(--nx-muted);}
-.nx-status.on, .nx-prev.live{color:#34D399;}
-[data-baseweb="input"], [data-baseweb="base-input"]{background:rgba(255,255,255,.05) !important;border-radius:12px;}
-[data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea{
-  color:var(--nx-text) !important;-webkit-text-fill-color:var(--nx-text);caret-color:var(--nx-text);background:transparent !important;}
-[data-testid="stTextInput"] input::placeholder, [data-testid="stChatInput"] textarea::placeholder{
-  color:var(--nx-muted) !important;-webkit-text-fill-color:var(--nx-muted);opacity:1;}
-[data-testid="stChatInput"] > div, [data-testid="stChatInputContainer"]{background:transparent !important;}
-[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code{
-  background:#0C1222 !important;color:var(--nx-text) !important;border-radius:12px;}
-[data-testid="stCode"]{border:1px solid var(--nx-line);}
-[data-testid="stCode"] button{color:var(--nx-text) !important;}
-[data-testid="stPopoverBody"], [data-baseweb="popover"] > div{background:#10182A !important;color:var(--nx-text);
-  border:1px solid var(--nx-line);border-radius:16px;}
-[data-testid="stAlert"], [data-testid="stAlertContainer"]{background:rgba(255,255,255,.06) !important;
-  border:1px solid var(--nx-line);border-radius:12px;color:var(--nx-text);}
-[data-testid="stToast"]{background:#10182A !important;color:var(--nx-text) !important;border:1px solid var(--nx-line);}
-[data-testid="stHeader"] button, [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] button{
-  color:var(--nx-text) !important;}
-[data-testid="stCheckbox"] span[role="checkbox"]{border-color:var(--nx-muted);}
-.stButton > button p, [data-testid="stFormSubmitButton"] button p{color:inherit !important;}
 
 @media (max-width: 640px){
   [data-testid="stMainBlockContainer"], .block-container{padding:.8rem .8rem 6rem;}
@@ -1134,8 +1245,90 @@ html{color-scheme:dark;}
 """
 
 
-def inject_css() -> None:
-    st.html(CSS)
+def theme_css(theme_mode: str = "dark") -> str:
+    if theme_mode == "light":
+        return (
+            BASE_CSS
+            + """
+<style>
+:root{
+  --nx-bg:#F4F6FC; --nx-bg2:#FFFFFF; --nx-blue:#3B6FE0; --nx-violet:#7C3AED;
+  --nx-text:#111827; --nx-muted:rgba(17,24,39,.62); --nx-line:rgba(17,24,39,.12);
+  --nx-glass:rgba(255,255,255,.84); --nx-card:rgba(255,255,255,.92);
+  --nx-grad:linear-gradient(135deg,#3B6FE0 0%,#7C3AED 100%);
+}
+html{color-scheme:light;}
+[data-testid="stApp"]{
+  background:
+    radial-gradient(900px 520px at 88% -8%, rgba(124,58,237,.12), transparent 60%),
+    radial-gradient(820px 520px at -8% 108%, rgba(59,111,224,.12), transparent 60%),
+    #F4F6FC;
+  color:var(--nx-text);
+}
+[data-testid="stSidebar"]{
+  background:rgba(255,255,255,.88);backdrop-filter:blur(22px);
+  border-right:1px solid var(--nx-line);
+}
+.nx-logo::after{content:"";position:absolute;inset:7px;border-radius:50%;background:#FFFFFF;}
+.nx-row.in .nx-bubble{background:#FFFFFF;color:var(--nx-text);border:1px solid var(--nx-line);border-bottom-left-radius:4px;}
+.stButton > button, [data-testid="stFormSubmitButton"] button, [data-testid="stPopover"] > div > button{
+  background:rgba(255,255,255,.9);color:var(--nx-text);}
+[data-baseweb="input"], [data-baseweb="base-input"]{background:#FFFFFF !important;border-radius:12px;}
+[data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea{
+  color:var(--nx-text) !important;-webkit-text-fill-color:var(--nx-text);caret-color:var(--nx-text);}
+</style>
+"""
+        )
+
+    return (
+        BASE_CSS
+        + """
+<style>
+:root{
+  --nx-bg:#090D18; --nx-bg2:#10182A; --nx-blue:#4285FF; --nx-violet:#8B5CF6;
+  --nx-text:#F4F6FF; --nx-muted:rgba(244,246,255,.58); --nx-line:rgba(255,255,255,.08);
+  --nx-glass:rgba(16,24,42,.66); --nx-card:rgba(255,255,255,.04);
+  --nx-grad:linear-gradient(135deg,#4285FF 0%,#8B5CF6 100%);
+}
+html{color-scheme:dark;}
+[data-testid="stApp"]{
+  background:
+    radial-gradient(900px 520px at 88% -8%, rgba(139,92,246,.22), transparent 60%),
+    radial-gradient(820px 520px at -8% 108%, rgba(66,133,255,.18), transparent 60%),
+    #090D18;
+  color:var(--nx-text);
+}
+[data-testid="stSidebar"]{
+  background:rgba(12,18,34,.82);backdrop-filter:blur(22px);
+  border-right:1px solid var(--nx-line);
+}
+.nx-logo::after{content:"";position:absolute;inset:7px;border-radius:50%;background:#0C1222;}
+.nx-row.in .nx-bubble{background:#18223A;color:var(--nx-text);border:1px solid var(--nx-line);border-bottom-left-radius:4px;}
+.stButton > button, [data-testid="stFormSubmitButton"] button, [data-testid="stPopover"] > div > button{
+  background:rgba(255,255,255,.05);color:var(--nx-text);}
+.stButton > button:hover, [data-testid="stFormSubmitButton"] button:hover, [data-testid="stPopover"] > div > button:hover{
+  background:rgba(139,92,246,.14);color:#fff;}
+[data-baseweb="input"], [data-baseweb="base-input"]{background:rgba(255,255,255,.05) !important;border-radius:12px;}
+[data-testid="stTextInput"] input, [data-testid="stChatInput"] textarea{
+  color:var(--nx-text) !important;-webkit-text-fill-color:var(--nx-text);caret-color:var(--nx-text);background:transparent !important;}
+[data-testid="stTextInput"] input::placeholder, [data-testid="stChatInput"] textarea::placeholder{
+  color:var(--nx-muted) !important;-webkit-text-fill-color:var(--nx-muted);opacity:1;}
+[data-testid="stChatInput"] > div, [data-testid="stChatInputContainer"]{background:transparent !important;}
+[data-testid="stCode"], [data-testid="stCode"] pre, [data-testid="stCode"] code{
+  background:#0C1222 !important;color:var(--nx-text) !important;border-radius:12px;}
+[data-testid="stCode"]{border:1px solid var(--nx-line);}
+[data-testid="stPopoverBody"], [data-baseweb="popover"] > div{background:#10182A !important;color:var(--nx-text);
+  border:1px solid var(--nx-line);border-radius:16px;}
+[data-testid="stAlert"], [data-testid="stAlertContainer"]{background:rgba(255,255,255,.06) !important;
+  border:1px solid var(--nx-line);border-radius:12px;color:var(--nx-text);}
+[data-testid="stToast"]{background:#10182A !important;color:var(--nx-text) !important;border:1px solid var(--nx-line);}
+</style>
+"""
+    )
+
+
+def inject_css(theme_mode: str = "dark") -> None:
+    st.html(theme_css(theme_mode))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1151,6 +1344,11 @@ def init_state() -> None:
         "add_result": None,
         "login_fails": 0,
         "login_locked_until": 0.0,
+        "sound_on": True,
+        "sound_style": "classic",
+        "theme_mode": "dark",
+        "message_preview": True,
+        "enter_to_send": True,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -1249,19 +1447,22 @@ def render_auth() -> None:
 # Sidebar
 # ─────────────────────────────────────────────────────────────────────────────
 
-def contact_card_html(c: dict, me: int, offset: int) -> str:
+def contact_card_html(c: dict, me: int, offset: int, show_preview: bool = True) -> str:
     call_by = active_call({"call_started_by": c["call_started_by"], "call_started_at": c["call_started_at"]})
     if call_by:
         preview = '<span class="nx-prev live">Video call in progress</span>'
     elif c["last_body"] is not None:
-        prefix = "You: " if c["last_sender"] == me else ""
-        preview = f'<span class="nx-prev">{esc(prefix + short_preview(c["last_body"]))}</span>'
+        if show_preview:
+            prefix = "You: " if c["last_sender"] == me else ""
+            preview = f'<span class="nx-prev">{esc(prefix + short_preview(c["last_body"]))}</span>'
+        else:
+            preview = '<span class="nx-prev">Message preview hidden</span>'
     else:
         preview = '<span class="nx-prev">Say hello</span>'
     badge = f'<span class="nx-badge">{c["unread"]}</span>' if c["unread"] else ""
     return (
         '<div class="nx-contact">'
-        + avatar_html(c["display_name"], c["id"], 46, is_online(c["last_seen"]))
+        + profile_avatar_html(c, 46, is_online(c["last_seen"]))
         + '<div class="nx-ct"><div class="nx-ct-top">'
         + f'<span class="nx-name">{esc(c["display_name"])}</span>'
         + f'<span class="nx-time">{esc(list_time_label(c["last_at"], offset))}</span></div>'
@@ -1269,7 +1470,7 @@ def contact_card_html(c: dict, me: int, offset: int) -> str:
     )
 
 
-def sidebar_chats_body(me: int, query: str) -> None:
+def sidebar_chats_body(me: int, query: str, show_preview: bool = True) -> None:
     touch_presence(me)
     offset = tz_offset_minutes()
     waiting = pending_incoming_count(me)
@@ -1291,10 +1492,14 @@ def sidebar_chats_body(me: int, query: str) -> None:
     for c in contacts:
         prefix = "contactsel_" if c["id"] == active else "contact_"
         with st.container(key=f"{prefix}{c['id']}"):
-            st.html(contact_card_html(c, me, offset))
-            if st.button("Open chat", key=f"open_{c['id']}", width="stretch",
-                         type="primary" if c["id"] == active else "secondary",
-                         help=f"Chat with {c['display_name']}"):
+            st.html(contact_card_html(c, me, offset, show_preview=show_preview))
+            if st.button(
+                "Open chat",
+                key=f"open_{c['id']}",
+                width="stretch",
+                type="primary" if c["id"] == active else "secondary",
+                help=f"Chat with {c['display_name']}",
+            ):
                 switch_contact(me, c["id"])
                 st.rerun()
 
@@ -1311,7 +1516,7 @@ def sidebar_requests_body(me: int) -> None:
             with st.container(key=f"req_in_{r['id']}"):
                 st.html(
                     '<div class="nx-card">'
-                    + avatar_html(r["display_name"], r["user_id"], 40)
+                    + profile_avatar_html(r, 40)
                     + f'<div><div class="nx-name">{esc(r["display_name"])}</div>'
                     + f'<div class="nx-sub">@{esc(r["username"])}</div></div></div>'
                 )
@@ -1330,7 +1535,7 @@ def sidebar_requests_body(me: int) -> None:
             with st.container(key=f"req_out_{r['id']}"):
                 st.html(
                     '<div class="nx-card">'
-                    + avatar_html(r["display_name"], r["user_id"], 40)
+                    + profile_avatar_html(r, 40)
                     + f'<div><div class="nx-name">{esc(r["display_name"])}</div>'
                     + '<div class="nx-sub">Waiting for a reply</div></div></div>'
                 )
@@ -1344,8 +1549,12 @@ def sidebar_add_body(me: dict) -> None:
     st.code(me["pulse_id"], language=None)
     st.caption("Share this ID so friends can find you.")
     with st.form("add_contact_form", clear_on_submit=False):
-        pulse = st.text_input("Friend's Pulse ID", key="add_pulse_input",
-                              placeholder="PULSE-AB123-DG345", max_chars=24)
+        pulse = st.text_input(
+            "Friend's Pulse ID",
+            key="add_pulse_input",
+            placeholder="PULSE-AB123-DG345",
+            max_chars=24,
+        )
         searched = st.form_submit_button("Find user", type="primary", width="stretch")
     if searched:
         normalized = normalize_pulse(pulse)
@@ -1399,7 +1608,6 @@ def render_sidebar(me: dict) -> None:
             '<div class="nx-brand"><div class="nx-logo"></div><div>'
             '<div class="nx-wordmark">NEXORA PULSE</div><div class="nx-tag">Your digital universe</div></div></div>'
         )
-        # profile row
         with st.container(key="profilerow"):
             c1, c2 = st.columns([4, 1.6], vertical_alignment="center")
             with c1:
@@ -1424,18 +1632,34 @@ def render_sidebar(me: dict) -> None:
             st.session_state.side_view = "add"
             st.rerun()
         req_label = f"Requests ({waiting})" if waiting else "Requests"
-        if n3.button(req_label, key="nav_requests", type="primary" if view == "requests" else "secondary",
-                     width="stretch"):
+        if n3.button(
+            req_label,
+            key="nav_requests",
+            type="primary" if view == "requests" else "secondary",
+            width="stretch",
+        ):
             st.session_state.side_view = "requests"
             st.rerun()
-        if st.button("⚙️ Settings", key="nav_settings", type="primary" if view == "settings" else "secondary", width="stretch"):
+        if st.button(
+            "⚙️ Settings",
+            key="nav_settings",
+            type="primary" if view == "settings" else "secondary",
+            width="stretch",
+        ):
             st.session_state.side_view = "settings"
             st.rerun()
 
+        show_preview = bool(me.get("message_preview", 1))
         if view == "chats":
-            query = st.text_input("Search contacts", key="contact_search",
-                                  placeholder="Search contacts", label_visibility="collapsed")
-            st.fragment(sidebar_chats_body, run_every=SIDEBAR_REFRESH_SECONDS)(me["id"], query)
+            query = st.text_input(
+                "Search contacts",
+                key="contact_search",
+                placeholder="Search contacts",
+                label_visibility="collapsed",
+            )
+            st.fragment(sidebar_chats_body, run_every=SIDEBAR_REFRESH_SECONDS)(
+                me["id"], query, show_preview
+            )
         elif view == "requests":
             st.fragment(sidebar_requests_body, run_every=SIDEBAR_REFRESH_SECONDS)(me["id"])
         elif view == "settings":
@@ -1469,7 +1693,7 @@ def head_identity(contact_id: int) -> None:
     on = " on" if status == "online" else ""
     st.html(
         '<div class="nx-head">'
-        + avatar_html(contact["display_name"], contact["id"], 44, status == "online")
+        + profile_avatar_html(contact, 44, status == "online")
         + f'<div><div class="nx-name">{esc(contact["display_name"])}</div>'
         + f'<div class="nx-status{on}">{esc(status)}</div></div></div>'
     )
@@ -1482,8 +1706,14 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
         with c1:
             st.fragment(head_identity, run_every=6)(contact["id"])
         with c2:
-            if st.button("Video call", key=f"videocall_{conv['id']}", icon=":material/videocam:",
-                         type="primary", width="stretch", disabled=in_call):
+            if st.button(
+                "Video call",
+                key=f"videocall_{conv['id']}",
+                icon=":material/videocam:",
+                type="primary",
+                width="stretch",
+                disabled=in_call,
+            ):
                 if start_call(me["id"], conv["id"]):
                     st.session_state.in_call = conv["id"]
                     st.rerun()
@@ -1491,8 +1721,11 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
                     st.error("Calls are only available between contacts.")
         with c3:
             with st.popover("Search", icon=":material/search:", width="stretch"):
-                st.text_input("Search in this conversation", key=f"msg_search_{conv['id']}",
-                              placeholder="Type to filter messages")
+                st.text_input(
+                    "Search in this conversation",
+                    key=f"msg_search_{conv['id']}",
+                    placeholder="Type to filter messages",
+                )
                 st.caption("Press Enter to apply. Clear the box to see everything.")
         with c4:
             with st.popover("More", icon=":material/more_horiz:", width="stretch"):
@@ -1501,8 +1734,12 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
                 st.divider()
                 st.markdown("**Your profile**")
                 with st.form(f"rename_form_{conv['id']}", border=False):
-                    new_name = st.text_input("Display name", value=me["display_name"],
-                                             key=f"rename_input_{conv['id']}", max_chars=MAX_DISPLAY_NAME)
+                    new_name = st.text_input(
+                        "Display name",
+                        value=me["display_name"],
+                        key=f"rename_input_{conv['id']}",
+                        max_chars=MAX_DISPLAY_NAME,
+                    )
                     if st.form_submit_button("Save name", width="stretch"):
                         ok, msg = update_display_name(me["id"], new_name)
                         (st.toast if ok else st.error)(msg)
@@ -1511,9 +1748,16 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
                 st.caption("Your Pulse ID")
                 st.code(me["pulse_id"], language=None)
                 st.divider()
-                sure = st.checkbox(f"Remove {contact['display_name']} from my contacts",
-                                   key=f"remove_confirm_{conv['id']}")
-                if st.button("Remove contact", key=f"remove_btn_{conv['id']}", disabled=not sure, width="stretch"):
+                sure = st.checkbox(
+                    f"Remove {contact['display_name']} from my contacts",
+                    key=f"remove_confirm_{conv['id']}",
+                )
+                if st.button(
+                    "Remove contact",
+                    key=f"remove_btn_{conv['id']}",
+                    disabled=not sure,
+                    width="stretch",
+                ):
                     if st.session_state.get("in_call") == conv["id"]:
                         end_call(me["id"], conv["id"])
                     remove_contact(me["id"], contact["id"])
@@ -1527,7 +1771,7 @@ def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
     """Auto-refreshing message list (runs as a Streamlit fragment)."""
     touch_presence(me_id)
     conv = get_conversation(me_id, contact_id)
-    if conv is None or conv["id"] != conv_id:  # friendship ended in the meantime
+    if conv is None or conv["id"] != conv_id:
         st.session_state.active_contact = None
         st.session_state.in_call = None
         st.rerun()
@@ -1535,7 +1779,7 @@ def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
     messages, total = fetch_messages(me_id, conv_id, limit)
     if any(m["sender_id"] != me_id and m["read_at"] is None for m in messages):
         mark_read(me_id, conv_id)
-        for m in messages:  # show them as read right away
+        for m in messages:
             if m["sender_id"] != me_id:
                 m["read_at"] = m["read_at"] or ts()
 
@@ -1581,7 +1825,9 @@ def render_call(me: dict, contact: dict, conv: dict) -> None:
 
 def render_settings(me: dict) -> None:
     st.markdown("# Settings")
-    st.caption("Manage your profile and how NEXORA PULSE behaves.")
+    st.caption("Manage your profile, notifications, account, and general preferences.")
+
+    # ── Profile ──────────────────────────────────────────────────────────────
     st.markdown("### Profile")
     c1, c2 = st.columns([1, 3], vertical_alignment="center")
     with c1:
@@ -1589,43 +1835,117 @@ def render_settings(me: dict) -> None:
     with c2:
         st.markdown(f"**{esc(me['display_name'])}**")
         st.caption(f"@{esc(me['username'])} · {esc(me['pulse_id'])}")
-    upload = st.file_uploader("Profile picture", type=["png", "jpg", "jpeg", "webp"],
-                              key="settings_profile_upload", help="Choose a PNG, JPG, or WEBP image (max 5 MB).")
+
+    upload = st.file_uploader(
+        "Profile picture",
+        type=ALLOWED_AVATAR_TYPES,
+        key="settings_profile_upload",
+        help="Choose a PNG, JPG, JPEG, or WEBP image (max 5 MB).",
+    )
+    valid_upload_bytes: bytes | None = None
+    valid_upload_mime: str | None = None
     if upload is not None:
         raw = upload.getvalue()
-        if len(raw) > 5 * 1024 * 1024:
+        if len(raw) > MAX_AVATAR_BYTES:
             st.error("Profile pictures must be 5 MB or smaller.")
         else:
+            valid_upload_bytes = raw
+            valid_upload_mime = resolve_avatar_mime(upload.name, upload.type)
             st.image(raw, caption="Picture preview", width=150)
-    st.markdown("### Notifications")
-    sounds = st.toggle("Play notification sounds", value=bool(me.get("sound_enabled", 1)), key="settings_sound_enabled")
-    sound_names = {"classic": "Classic", "soft": "Soft", "chime": "Chime"}
-    style = st.selectbox("Notification sound", options=list(sound_names),
-                         format_func=lambda value: sound_names[value],
-                         index=list(sound_names).index(me.get("sound_style", "classic") if me.get("sound_style", "classic") in sound_names else "classic"),
-                         key="settings_sound_style", disabled=not sounds)
-    if st.button("Save settings", key="save_settings_btn", type="primary", width="stretch"):
+
+    if me.get("profile_picture") and st.button(
+        "Remove profile picture", key="remove_profile_picture"
+    ):
         try:
-            picture_bytes = upload.getvalue() if upload is not None and len(upload.getvalue()) <= 5 * 1024 * 1024 else None
-            picture_mime = upload.type if upload is not None and picture_bytes is not None else None
-            save_user_settings(me["id"], sounds, style, picture_bytes, picture_mime,
-                               update_picture=upload is not None and picture_bytes is not None)
-            st.session_state.sound_on = bool(sounds)
-            st.toast("Settings saved.")
-            st.rerun()
-        except (sqlite3.Error, ValueError) as exc:
-            st.error(f"Could not save settings: {exc}")
-    if me.get("profile_picture") and st.button("Remove profile picture", key="remove_profile_picture"):
-        try:
-            save_user_settings(me["id"], bool(me.get("sound_enabled", 1)), me.get("sound_style", "classic"),
-                               None, None, update_picture=True)
+            save_user_settings(
+                user_id=me["id"],
+                sound_enabled=bool(me.get("sound_enabled", 1)),
+                sound_style=str(me.get("sound_style", "classic")),
+                theme_mode=str(me.get("theme_mode", "dark")),
+                message_preview=bool(me.get("message_preview", 1)),
+                enter_to_send=bool(me.get("enter_to_send", 1)),
+                profile_picture=None,
+                profile_mime=None,
+                update_picture=True,
+            )
             st.toast("Profile picture removed.")
             st.rerun()
         except sqlite3.Error as exc:
             st.error(f"Could not remove profile picture: {exc}")
+
+    # ── Notifications ────────────────────────────────────────────────────────
+    st.markdown("### Notifications")
+    sounds = st.toggle(
+        "Play notification sounds",
+        value=bool(me.get("sound_enabled", 1)),
+        key="settings_sound_enabled",
+    )
+    sound_names = {"classic": "Classic", "soft": "Soft", "chime": "Chime"}
+    cur_style = str(me.get("sound_style", "classic"))
+    if cur_style not in sound_names:
+        cur_style = "classic"
+    style = st.selectbox(
+        "Notification sound",
+        options=list(sound_names),
+        format_func=lambda value: sound_names[value],
+        index=list(sound_names).index(cur_style),
+        key="settings_sound_style",
+        disabled=not sounds,
+    )
+
+    # ── General ──────────────────────────────────────────────────────────────
+    st.markdown("### General")
+    theme_names = {"dark": "Dark", "light": "Light"}
+    cur_theme = str(me.get("theme_mode", "dark"))
+    if cur_theme not in theme_names:
+        cur_theme = "dark"
+    chosen_theme = st.selectbox(
+        "Appearance",
+        options=list(theme_names),
+        format_func=lambda value: theme_names[value],
+        index=list(theme_names).index(cur_theme),
+        key="settings_theme_mode",
+    )
+    msg_preview = st.toggle(
+        "Show message previews in contacts",
+        value=bool(me.get("message_preview", 1)),
+        key="settings_message_preview",
+    )
+    enter_send = st.toggle(
+        "Show quick-send shortcut hint in chat input",
+        value=bool(me.get("enter_to_send", 1)),
+        key="settings_enter_to_send",
+    )
+
+    if st.button("Save settings", key="save_settings_btn", type="primary", width="stretch"):
+        try:
+            save_user_settings(
+                user_id=me["id"],
+                sound_enabled=bool(sounds),
+                sound_style=style,
+                theme_mode=chosen_theme,
+                message_preview=bool(msg_preview),
+                enter_to_send=bool(enter_send),
+                profile_picture=valid_upload_bytes,
+                profile_mime=valid_upload_mime,
+                update_picture=valid_upload_bytes is not None,
+            )
+            st.session_state.sound_on = bool(sounds)
+            st.session_state.sound_style = style
+            st.session_state.theme_mode = chosen_theme
+            st.session_state.message_preview = bool(msg_preview)
+            st.session_state.enter_to_send = bool(enter_send)
+            st.toast("Settings saved.")
+            st.rerun()
+        except (sqlite3.Error, ValueError) as exc:
+            st.error(f"Could not save settings: {exc}")
+
+    # ── Account ──────────────────────────────────────────────────────────────
     st.divider()
     st.markdown("### Account")
-    st.caption("You can safely sign out. Your account and chat history will remain saved on this device/server database.")
+    st.caption(
+        "You can safely sign out. Your account and chat history will remain saved in the SQLite database."
+    )
     if st.button("Log out", key="settings_logout_btn", icon=":material/logout:"):
         log_out()
         st.rerun()
@@ -1653,13 +1973,11 @@ def render_main(me: dict) -> None:
         render_call(me, contact, conv)
         return
 
-    # Attachments and voice recording; composer accepts very long pasted text.
     with st.popover("＋ Attach media", icon=":material/attach_file:"):
         with st.form(f"upload_form_{conv['id']}", clear_on_submit=True):
             uploaded = st.file_uploader(
                 "Choose an image, audio, or video",
-                type=["png", "jpg", "jpeg", "gif", "webp", "mp3", "wav", "m4a",
-                      "ogg", "aac", "mp4", "mov", "webm", "m4v"],
+                type=ALLOWED_MEDIA_TYPES,
                 accept_multiple_files=False,
                 help="Maximum file size: 20 MB.",
                 key=f"media_upload_{conv['id']}",
@@ -1673,13 +1991,24 @@ def render_main(me: dict) -> None:
                 if not mime.startswith(("image/", "audio/", "video/")):
                     ext = Path(uploaded.name).suffix.lower()
                     mime = {
-                        ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg",
-                        ".gif":"image/gif", ".webp":"image/webp", ".mp3":"audio/mpeg",
-                        ".wav":"audio/wav", ".m4a":"audio/mp4", ".ogg":"audio/ogg",
-                        ".aac":"audio/aac", ".mp4":"video/mp4", ".mov":"video/quicktime",
-                        ".webm":"video/webm", ".m4v":"video/x-m4v",
+                        ".png": "image/png",
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                        ".gif": "image/gif",
+                        ".webp": "image/webp",
+                        ".mp3": "audio/mpeg",
+                        ".wav": "audio/wav",
+                        ".m4a": "audio/mp4",
+                        ".ogg": "audio/ogg",
+                        ".aac": "audio/aac",
+                        ".mp4": "video/mp4",
+                        ".mov": "video/quicktime",
+                        ".webm": "video/webm",
+                        ".m4v": "video/x-m4v",
                     }.get(ext, mime)
-                ok, msg = send_attachment(me["id"], conv["id"], uploaded.name, mime, uploaded.getvalue())
+                ok, msg = send_attachment(
+                    me["id"], conv["id"], uploaded.name, mime, uploaded.getvalue()
+                )
                 (st.toast if ok else st.error)(msg)
                 if ok:
                     st.rerun()
@@ -1690,15 +2019,25 @@ def render_main(me: dict) -> None:
         recording = st.audio_input("Record audio", key=f"audio_record_{conv['id']}_{rec_version}")
         if recording is not None:
             st.audio(recording)
-            if st.button("Send voice message", key=f"send_recording_{conv['id']}_{rec_version}", type="primary"):
+            if st.button(
+                "Send voice message",
+                key=f"send_recording_{conv['id']}_{rec_version}",
+                type="primary",
+            ):
                 ok, msg = send_attachment(
-                    me["id"], conv["id"], "voice-message.wav",
-                    recording.type or "audio/wav", recording.getvalue()
+                    me["id"],
+                    conv["id"],
+                    "voice-message.wav",
+                    recording.type or "audio/wav",
+                    recording.getvalue(),
                 )
                 (st.toast if ok else st.error)(msg)
                 if ok:
                     st.session_state[f"audio_record_version_{conv['id']}"] = rec_version + 1
                     st.rerun()
+
+    if bool(me.get("enter_to_send", 1)):
+        st.caption("Press Enter to send or paste long messages directly into the composer below.")
 
     draft = st.chat_input(
         f"Message {contact['display_name']} — paste long text here",
@@ -1711,13 +2050,14 @@ def render_main(me: dict) -> None:
             st.error(msg)
 
     query = st.session_state.get(f"msg_search_{conv['id']}", "") or ""
-    st.fragment(chat_body, run_every=CHAT_REFRESH_SECONDS)(me["id"], conv["id"], contact["id"], query)
+    st.fragment(chat_body, run_every=CHAT_REFRESH_SECONDS)(
+        me["id"], conv["id"], contact["id"], query
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Notification sounds (generated in the browser with the Web Audio API)
 # ─────────────────────────────────────────────────────────────────────────────
-NOTIFY_REFRESH_SECONDS = 2
 
 _AUDIO_HELPER_JS = """
 (function(){
@@ -1752,7 +2092,6 @@ _AUDIO_HELPER_JS = """
       }
     } catch(e) {}
   };
-  // browsers only allow sound after the person has interacted with the page
   function unlock(){ getCtx(); }
   document.addEventListener("click", unlock, {once: true});
   document.addEventListener("keydown", unlock, {once: true});
@@ -1765,12 +2104,12 @@ def audio_helper_html() -> str:
 
 
 def sound_html(kind: str) -> str:
-    # The nonce makes every emission unique so the browser runs it again.
     return f"<script>/*nx-sound:{kind}:{time.time_ns()}*/{_AUDIO_HELPER_JS}window.nxSound('{kind}');</script>"
 
 
 def incoming_events(me: int):
     """Newest message id sent *to* me, plus calls started by contacts."""
+    ensure_database_ready()
     with db() as cn:
         newest = cn.execute(
             "SELECT COALESCE(MAX(m.id), 0) FROM messages m "
@@ -1790,14 +2129,14 @@ def incoming_events(me: int):
 
 
 def notifier_body(me_id: int) -> None:
-    """Plays a ping for new messages and a ring for incoming calls (fragment)."""
+    """Plays a sound for new messages or calls only when sound_on is enabled."""
     ss = st.session_state
     newest, calls = incoming_events(me_id)
     play = None
 
     previous = ss.get("_notif_msg_id")
     if previous is None:
-        ss["_notif_msg_id"] = newest           # first run after login: no sound for old messages
+        ss["_notif_msg_id"] = newest
     else:
         if newest > previous:
             play = "ping"
@@ -1811,9 +2150,8 @@ def notifier_body(me_id: int) -> None:
         rung.add(key)
         if active_call(call) and ss.get("in_call") != call["id"] and previous is not None:
             play = "ring"
-        # (previous is None: a call that was already running at login is not rung)
 
-    if play and ss.get("sound_on", True):
+    if play and bool(ss.get("sound_on", True)):
         sound_kind = "ring" if play == "ring" else ss.get("sound_style", "classic")
         st.html(sound_html(sound_kind), unsafe_allow_javascript=True)
 
@@ -1823,27 +2161,41 @@ def notifier_body(me_id: int) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    st.set_page_config(page_title=APP_NAME, page_icon="🌌", layout="wide", initial_sidebar_state="auto")
+    st.set_page_config(
+        page_title=APP_NAME,
+        page_icon="🌌",
+        layout="wide",
+        initial_sidebar_state="auto",
+    )
     try:
-        _init_once(str(DB_PATH))
+        ensure_database_ready()
     except sqlite3.Error as exc:
         st.error(f"The database could not be opened: {exc}")
         st.stop()
-    inject_css()
+
     init_state()
 
     try:
         if st.session_state.user_id is None:
+            inject_css(str(st.session_state.get("theme_mode", "dark")))
             render_auth()
             return
+
         me = get_user(st.session_state.user_id)
-        if me is None:  # account vanished (e.g. database replaced)
+        if me is None:
             log_out()
             st.rerun()
+
         touch_presence(me["id"])
         st.session_state.sound_on = bool(me.get("sound_enabled", 1))
-        st.session_state.sound_style = me.get("sound_style", "classic")
-        st.html(audio_helper_html(), unsafe_allow_javascript=True)
+        st.session_state.sound_style = str(me.get("sound_style", "classic"))
+        st.session_state.theme_mode = str(me.get("theme_mode", "dark"))
+        st.session_state.message_preview = bool(me.get("message_preview", 1))
+        st.session_state.enter_to_send = bool(me.get("enter_to_send", 1))
+
+        inject_css(st.session_state.theme_mode)
+        if st.session_state.sound_on:
+            st.html(audio_helper_html(), unsafe_allow_javascript=True)
         render_sidebar(me)
         render_main(me)
         st.fragment(notifier_body, run_every=NOTIFY_REFRESH_SECONDS)(me["id"])
@@ -1853,3 +2205,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+```
