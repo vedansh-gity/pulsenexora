@@ -672,7 +672,24 @@ def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data:
     return True, "Attachment sent."
 
 
+def ensure_attachment_schema() -> None:
+    """Create the attachment table even when Streamlit reuses a cached init."""
+    with db(write=True) as c:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS message_attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL UNIQUE
+                    REFERENCES messages(id) ON DELETE CASCADE,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_data BLOB NOT NULL,
+                file_size INTEGER NOT NULL
+            )
+        """)
+
+
 def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
+    ensure_attachment_schema()
     """Returns (messages oldest->newest, total_count). Empty for non-participants."""
     with db() as c:
         conv = c.execute(
