@@ -298,6 +298,11 @@ def init_schema() -> None:
             conn.executescript(SCHEMA)
             _ensure_user_settings_schema(conn)
 
+            # Add disappearing-message settings without changing existing chats.
+            conv_cols = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+            if "disappearing_seconds" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN disappearing_seconds INTEGER NOT NULL DEFAULT 0")
+
             # Upgrade older databases whose messages were limited to 2,000 chars.
             sql_row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
@@ -330,6 +335,10 @@ def init_schema() -> None:
                 )
                 conn.execute("PRAGMA foreign_keys = ON")
 
+            msg_cols = {row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "expires_at" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN expires_at TEXT")
+
             if conn.in_transaction:
                 conn.execute("COMMIT")
         except BaseException:
@@ -344,7 +353,7 @@ def init_schema() -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def _init_once(path: str, schema_rev: int = 3) -> bool:
+def _init_once(path: str, schema_rev: int = 4) -> bool:
     init_schema()
     return True
 
@@ -831,9 +840,10 @@ def send_message(me: int, conv_id: int, body: str):
         other = conv["user_b_id"] if conv["user_a_id"] == me else conv["user_a_id"]
         if not _are_friends(c, me, other):
             return False, "You can only message accepted contacts."
+        expiry = _expiry_for_conversation(c, conv_id)
         c.execute(
-            "INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)",
-            (conv_id, me, text, ts()),
+            "INSERT INTO messages (conversation_id, sender_id, body, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (conv_id, me, text, ts(), expiry),
         )
     return True, "Sent."
 
@@ -865,9 +875,10 @@ def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data:
         other = conv["user_b_id"] if conv["user_a_id"] == me else conv["user_a_id"]
         if not _are_friends(c, me, other):
             return False, "You can only message accepted contacts."
+        expiry = _expiry_for_conversation(c, conv_id)
         cur = c.execute(
-            "INSERT INTO messages (conversation_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)",
-            (conv_id, me, label, ts()),
+            "INSERT INTO messages (conversation_id, sender_id, body, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (conv_id, me, label, ts(), expiry),
         )
         c.execute(
             "INSERT INTO message_attachments (message_id, file_name, mime_type, file_data, file_size) "
@@ -875,6 +886,43 @@ def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data:
             (cur.lastrowid, safe_name, mime_type, sqlite3.Binary(data), len(data)),
         )
     return True, "Attachment sent."
+
+
+def _expiry_for_conversation(conn: sqlite3.Connection, conv_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT disappearing_seconds FROM conversations WHERE id=?", (conv_id,)
+    ).fetchone()
+    seconds = int(row[0] or 0) if row else 0
+    return ts(utcnow() + timedelta(seconds=seconds)) if seconds > 0 else None
+
+
+def set_disappearing_timer(me: int, conv_id: int, seconds: int) -> tuple[bool, str]:
+    """Set expiry for new messages in a conversation; 0 disables the timer."""
+    allowed = {0, 86400, 604800, 7776000}
+    if seconds not in allowed:
+        return False, "Choose a supported disappearing-message duration."
+    with db(write=True) as c:
+        cur = c.execute(
+            "UPDATE conversations SET disappearing_seconds=? "
+            "WHERE id=? AND (user_a_id=? OR user_b_id=?)",
+            (seconds, conv_id, me, me),
+        )
+        if cur.rowcount != 1:
+            return False, "Conversation not found."
+    return True, "Disappearing-message timer updated. It applies to new messages only."
+
+
+def delete_message(me: int, conv_id: int, message_id: int) -> tuple[bool, str]:
+    """Delete one of the current user's messages for both chat participants."""
+    with db(write=True) as c:
+        cur = c.execute(
+            "DELETE FROM messages WHERE id=? AND conversation_id=? AND sender_id=? "
+            "AND EXISTS (SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?))",
+            (message_id, conv_id, me, conv_id, me, me),
+        )
+    if cur.rowcount:
+        return True, "Message deleted for everyone."
+    return False, "Message could not be deleted. You can only delete your own messages."
 
 
 def ensure_attachment_schema() -> None:
@@ -899,18 +947,23 @@ def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
     """Returns (messages oldest->newest, total_count). Empty for non-participants."""
     ensure_database_ready()
     ensure_attachment_schema()
-    with db() as c:
+    with db(write=True) as c:
         conv = c.execute(
             "SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?)",
             (conv_id, me, me),
         ).fetchone()
         if conv is None:
             return [], 0
+        # Expired rows are removed from SQLite; linked media is removed by FK cascade.
+        c.execute(
+            "DELETE FROM messages WHERE conversation_id=? AND expires_at IS NOT NULL AND expires_at<=?",
+            (conv_id, ts()),
+        )
         total = c.execute(
             "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conv_id,)
         ).fetchone()[0]
         rows = c.execute(
-            "SELECT m.id, m.sender_id, m.body, m.created_at, m.read_at, "
+            "SELECT m.id, m.sender_id, m.body, m.created_at, m.read_at, m.expires_at, "
             "a.file_name, a.mime_type, a.file_data, a.file_size "
             "FROM (SELECT id, sender_id, body, created_at, read_at FROM messages "
             "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) m "
@@ -1796,7 +1849,65 @@ def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
             st.session_state[f"msg_limit_{conv_id}"] = limit + PAGE_SIZE
             st.rerun(scope="fragment")
 
+    # Per-chat disappearing-message controls. The timer affects newly sent messages.
+    with st.expander("Disappearing messages", expanded=False):
+        current_timer = 0
+        with db() as c:
+            timer_row = c.execute(
+                "SELECT disappearing_seconds FROM conversations WHERE id=?", (conv_id,)
+            ).fetchone()
+        if timer_row:
+            current_timer = int(timer_row[0] or 0)
+        timer_options = {
+            "Off": 0,
+            "24 hours": 86400,
+            "7 days": 604800,
+            "90 days": 7776000,
+        }
+        labels = list(timer_options)
+        current_label = next((label for label, value in timer_options.items() if value == current_timer), "Off")
+        selected_label = st.selectbox(
+            "Automatically delete new messages after",
+            labels,
+            index=labels.index(current_label),
+            key=f"disappear_select_{conv_id}",
+        )
+        if st.button("Save disappearing timer", key=f"disappear_save_{conv_id}"):
+            ok, message = set_disappearing_timer(me_id, conv_id, timer_options[selected_label])
+            (st.toast if ok else st.error)(message)
+            if ok:
+                st.rerun(scope="fragment")
+
     st.html(build_chat_html(me_id, messages, query, tz_offset_minutes()))
+
+    # A simple message manager keeps the chat bubbles compact while giving each
+    # of the user's own messages an explicit delete-for-everyone action.
+    own_messages = [m for m in messages if m["sender_id"] == me_id]
+    if own_messages:
+        with st.expander("Delete one of your messages", expanded=False):
+            choices = {
+                f"{fmt_clock(to_local(parse_ts(m['created_at']), tz_offset_minutes()))} · {short_preview(m['body'], 70)} · #{m['id']}": m["id"]
+                for m in reversed(own_messages)
+            }
+            selected_message = st.selectbox(
+                "Choose a message",
+                list(choices),
+                key=f"delete_message_select_{conv_id}",
+            )
+            confirm_delete = st.checkbox(
+                "Delete this message for everyone",
+                key=f"delete_message_confirm_{conv_id}",
+            )
+            if st.button(
+                "Delete message",
+                key=f"delete_message_btn_{conv_id}",
+                disabled=not confirm_delete,
+                type="secondary",
+            ):
+                ok, message = delete_message(me_id, conv_id, choices[selected_message])
+                (st.toast if ok else st.error)(message)
+                if ok:
+                    st.rerun(scope="fragment")
 
 
 def render_call(me: dict, contact: dict, conv: dict) -> None:
