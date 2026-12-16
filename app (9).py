@@ -13,17 +13,21 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import re
 import secrets
 import sqlite3
 import string
 import time
+import warnings
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 import streamlit as st
+from PIL import Image, ImageOps  # Pillow is installed together with Streamlit
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -40,14 +44,43 @@ MAX_PASSWORD_LEN = 128
 MAX_DISPLAY_NAME = 40
 MAX_MESSAGE_LEN = 1_000_000  # supports very long pasted messages
 
-MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB per attachment
-MAX_AVATAR_BYTES = 5 * 1024 * 1024       # 5 MB per profile picture
+MB = 1024 * 1024
+MAX_ATTACHMENT_BYTES = 20 * MB           # 20 MB per attachment
+MAX_FILES_PER_SEND = 5
+MAX_AVATAR_BYTES = 5 * MB                # 5 MB per profile picture
 ALLOWED_AVATAR_TYPES = ["png", "jpg", "jpeg", "webp"]
-ALLOWED_MEDIA_TYPES = [
-    "png", "jpg", "jpeg", "gif", "webp",
-    "mp3", "wav", "m4a", "ogg", "aac",
-    "mp4", "mov", "webm", "m4v",
-]
+
+# Allow-list of uploadable types (anything not listed, e.g. .exe, .html, .svg, .js, is refused).
+IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+               "gif": "image/gif", "webp": "image/webp"}
+AUDIO_TYPES = {"mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4",
+               "ogg": "audio/ogg", "aac": "audio/aac"}
+VIDEO_TYPES = {"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
+               "m4v": "video/x-m4v"}
+DOCUMENT_TYPES = {
+    "pdf": "application/pdf",
+    "txt": "text/plain", "csv": "text/csv", "md": "text/markdown", "json": "application/json",
+    "rtf": "application/rtf",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "ppt": "application/vnd.ms-powerpoint",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "odt": "application/vnd.oasis.opendocument.text",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+    "odp": "application/vnd.oasis.opendocument.presentation",
+    "zip": "application/zip",
+}
+ALL_UPLOAD_TYPES = {**IMAGE_TYPES, **AUDIO_TYPES, **VIDEO_TYPES, **DOCUMENT_TYPES}
+ALLOWED_MEDIA_TYPES = sorted(ALL_UPLOAD_TYPES)
+
+IMAGE_MAX_SIDE = 1600           # photos are resized on upload so chats stay fast
+INLINE_MAX_BYTES = 1_500_000    # only small photos / voice notes are embedded in the chat bubbles
+INLINE_MEDIA_LIMIT = 10         # …and only the newest few; everything is always in the Files viewer
+INLINE_CACHE_BYTES = 48 * MB
+
+FIXED_LABELS = {"[Image]", "[Audio]", "[Video]", "[Voice message]"}
 
 PAGE_SIZE = 150                 # messages loaded per conversation view
 CHAT_REFRESH_SECONDS = 2        # live message refresh
@@ -59,6 +92,11 @@ CALL_TTL = timedelta(hours=3)   # a "call in progress" marker expires after this
 
 MAX_LOGIN_FAILS = 5
 LOGIN_LOCK_SECONDS = 30
+
+# "Keep me signed in": a random token in a browser cookie; only its SHA-256 hash is stored.
+COOKIE_NAME = "nx_session"
+REMEMBER_DAYS = 30
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,100}$")
 
 VDO_BASE = "https://vdo.ninja/"
 
@@ -158,6 +196,14 @@ CREATE TABLE IF NOT EXISTS user_settings (
     enter_to_send    INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS login_tokens (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS friend_requests (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     sender_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -210,9 +256,16 @@ CREATE TABLE IF NOT EXISTS message_attachments (
     file_size   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS message_hidden (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_conv      ON messages (conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_requests_receiver  ON friend_requests (receiver_id, status);
 CREATE INDEX IF NOT EXISTS idx_requests_sender    ON friend_requests (sender_id, status);
+CREATE INDEX IF NOT EXISTS idx_tokens_user        ON login_tokens (user_id);
 """
 
 USER_SETTINGS_COLUMNS: list[tuple[str, str]] = [
@@ -353,7 +406,7 @@ def init_schema() -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def _init_once(path: str, schema_rev: int = 4) -> bool:
+def _init_once(path: str, schema_rev: int = 5) -> bool:
     init_schema()
     return True
 
@@ -418,6 +471,12 @@ def clean_message(value: str) -> str:
     return value.strip()
 
 
+def clean_filename(name: str) -> str:
+    name = _CONTROL_RE.sub("", name or "")
+    name = re.split(r"[\\/]", name)[-1].strip()
+    return name[:120] or "file"
+
+
 def generate_pulse_id() -> str:
     def part() -> str:
         letters = "".join(secrets.choice(string.ascii_uppercase) for _ in range(2))
@@ -444,6 +503,81 @@ def resolve_avatar_mime(file_name: str | None, mime_type: str | None) -> str:
     if mime_type in {"image/png", "image/jpeg", "image/webp"}:
         return mime_type
     return "image/png"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# "Keep me signed in" (browser cookie + hashed token in SQLite)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_login_token(user_id: int) -> str:
+    """Create a random sign-in token for this device. Only its hash is stored."""
+    ensure_database_ready()
+    token = secrets.token_urlsafe(32)
+    now = utcnow()
+    with db(write=True) as c:
+        c.execute("DELETE FROM login_tokens WHERE expires_at <= ?", (ts(now),))
+        c.execute(
+            "INSERT INTO login_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (_token_hash(token), user_id, ts(now), ts(now + timedelta(days=REMEMBER_DAYS))),
+        )
+    return token
+
+
+def user_for_login_token(token: str | None, renew: bool = True) -> int | None:
+    """Returns the user id for a valid, unexpired token (and extends it), else None."""
+    if not token or not TOKEN_RE.match(token):
+        return None
+    ensure_database_ready()
+    now = utcnow()
+    with db(write=True) as c:
+        row = c.execute(
+            "SELECT t.id, t.user_id FROM login_tokens t JOIN users u ON u.id = t.user_id "
+            "WHERE t.token_hash = ? AND t.expires_at > ?",
+            (_token_hash(token), ts(now)),
+        ).fetchone()
+        if row is None:
+            return None
+        if renew:
+            c.execute(
+                "UPDATE login_tokens SET expires_at = ? WHERE id = ?",
+                (ts(now + timedelta(days=REMEMBER_DAYS)), row["id"]),
+            )
+    return row["user_id"]
+
+
+def revoke_login_token(token: str | None) -> None:
+    if not token or not TOKEN_RE.match(token):
+        return
+    with db(write=True) as c:
+        c.execute("DELETE FROM login_tokens WHERE token_hash = ?", (_token_hash(token),))
+
+
+def revoke_all_login_tokens(user_id: int) -> None:
+    with db(write=True) as c:
+        c.execute("DELETE FROM login_tokens WHERE user_id = ?", (user_id,))
+
+
+def get_cookie_token() -> str | None:
+    try:
+        return st.context.cookies.get(COOKIE_NAME)
+    except Exception:
+        return None
+
+
+def cookie_script(token: str | None) -> str:
+    """JavaScript that stores (or clears) the sign-in cookie in this browser."""
+    if token and TOKEN_RE.match(token):
+        js = (
+            f'document.cookie="{COOKIE_NAME}={token}; max-age={REMEMBER_DAYS * 86400}; path=/; SameSite=Lax"'
+            '+(location.protocol==="https:"?"; Secure":"");'
+        )
+    else:
+        js = f'document.cookie="{COOKIE_NAME}=; max-age=0; path=/; SameSite=Lax";'
+    return f"<script>/*nx-cookie:{time.time_ns()}*/{js}</script>"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -783,12 +917,22 @@ def list_contacts(me: int, query: str = ""):
     SELECT u.id, u.display_name, u.username, u.last_seen,
            s.profile_picture, s.profile_mime,
            c.id AS conv_id, c.call_started_by, c.call_started_at,
-           (SELECT m.body       FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_body,
-           (SELECT m.created_at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_at,
-           (SELECT m.sender_id  FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_sender,
-           (SELECT m.id         FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_id,
+           (SELECT m.body       FROM messages m WHERE m.conversation_id = c.id
+              AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = :me)
+              ORDER BY m.id DESC LIMIT 1) AS last_body,
+           (SELECT m.created_at FROM messages m WHERE m.conversation_id = c.id
+              AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = :me)
+              ORDER BY m.id DESC LIMIT 1) AS last_at,
+           (SELECT m.sender_id  FROM messages m WHERE m.conversation_id = c.id
+              AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = :me)
+              ORDER BY m.id DESC LIMIT 1) AS last_sender,
+           (SELECT m.id         FROM messages m WHERE m.conversation_id = c.id
+              AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = :me)
+              ORDER BY m.id DESC LIMIT 1) AS last_id,
            (SELECT COUNT(*) FROM messages m
-             WHERE m.conversation_id = c.id AND m.sender_id <> :me AND m.read_at IS NULL) AS unread
+             WHERE m.conversation_id = c.id AND m.sender_id <> :me AND m.read_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = :me)
+           ) AS unread
     FROM friendships f
     JOIN users u ON u.id = CASE WHEN f.user_a_id = :me THEN f.user_b_id ELSE f.user_a_id END
     LEFT JOIN user_settings s ON s.user_id = u.id
@@ -823,6 +967,14 @@ def get_conversation(me: int, other: int):
     return dict(row) if row else None
 
 
+def _expiry_for_conversation(conn: sqlite3.Connection, conv_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT disappearing_seconds FROM conversations WHERE id=?", (conv_id,)
+    ).fetchone()
+    seconds = int(row[0] or 0) if row else 0
+    return ts(utcnow() + timedelta(seconds=seconds)) if seconds > 0 else None
+
+
 def send_message(me: int, conv_id: int, body: str):
     """Returns (ok, message). Only friends who belong to the conversation may send."""
     ensure_database_ready()
@@ -848,24 +1000,119 @@ def send_message(me: int, conv_id: int, body: str):
     return True, "Sent."
 
 
-def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data: bytes):
-    """Store an image, audio, or video attachment in SQLite."""
-    ensure_database_ready()
+# ── Attachments: photos, voice notes, audio, video and documents ─────────────
+
+def attachment_kind(mime: str | None) -> str:
+    mime = mime or ""
+    for prefix, kind in (("image/", "image"), ("audio/", "audio"), ("video/", "video")):
+        if mime.startswith(prefix):
+            return kind
+    return "file"
+
+
+def attachment_label(kind: str, name: str | None) -> str:
+    if kind == "audio" and (name or "").startswith("voice-message"):
+        return "[Voice message]"
+    return {"image": "[Image]", "audio": "[Audio]", "video": "[Video]"}.get(kind, f"[File] {name}")
+
+
+def fmt_size(n: int) -> str:
+    return f"{n / MB:.1f} MB" if n >= MB else f"{max(1, round(n / 1024))} KB"
+
+
+def _sniff_ok(ext: str, data: bytes) -> bool:
+    """The file's first bytes must match its extension (blocks disguised files)."""
+    h = data[:16]
+    if ext in ("jpg", "jpeg"):
+        return h[:3] == b"\xff\xd8\xff"
+    if ext == "png":
+        return h[:8] == b"\x89PNG\r\n\x1a\n"
+    if ext == "gif":
+        return h[:6] in (b"GIF87a", b"GIF89a")
+    if ext == "webp":
+        return h[:4] == b"RIFF" and h[8:12] == b"WEBP"
+    if ext == "wav":
+        return h[:4] == b"RIFF" and h[8:12] == b"WAVE"
+    if ext == "mp3":
+        return h[:3] == b"ID3" or (len(h) > 1 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0)
+    if ext == "aac":
+        return h[:3] == b"ID3" or h[4:8] == b"ftyp" or (len(h) > 1 and h[0] == 0xFF and (h[1] & 0xF0) == 0xF0)
+    if ext == "ogg":
+        return h[:4] == b"OggS"
+    if ext in ("m4a", "mp4", "m4v"):
+        return h[4:8] == b"ftyp"
+    if ext == "mov":
+        return h[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+    if ext == "webm":
+        return h[:4] == b"\x1a\x45\xdf\xa3"
+    if ext == "pdf":
+        return h[:5] == b"%PDF-"
+    if ext in ("docx", "xlsx", "pptx", "odt", "ods", "odp", "zip"):
+        return h[:4] in (b"PK\x03\x04", b"PK\x05\x06")
+    if ext in ("doc", "xls", "ppt"):
+        return h[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    if ext == "rtf":
+        return h[:5] == b"{\\rtf"
+    if ext in ("txt", "csv", "md", "json"):
+        return b"\x00" not in data[:8192]
+    return False
+
+
+def _compress_image(data: bytes, ext: str):
+    """Shrink big photos (max 1600 px) so chats stay fast. Falls back to the original."""
+    mime = IMAGE_TYPES[ext]
+    if ext == "gif":
+        return data, mime
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            Image.MAX_IMAGE_PIXELS = 40_000_000
+            with Image.open(io.BytesIO(data)) as im:
+                im.load()
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+                has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                out = io.BytesIO()
+                if has_alpha:
+                    im.convert("RGBA").save(out, "PNG", optimize=True)
+                    new_mime = "image/png"
+                else:
+                    im.convert("RGB").save(out, "JPEG", quality=82, optimize=True)
+                    new_mime = "image/jpeg"
+        result = out.getvalue()
+        return (result, new_mime) if len(result) < len(data) else (data, mime)
+    except Exception:
+        return data, mime
+
+
+def prepare_attachment(file_name: str, data: bytes):
+    """Validate an upload. Returns (ok, error_message, attachment_dict)."""
+    name = clean_filename(file_name)
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if not data:
-        return False, "The selected file is empty."
+        return False, "The selected file is empty.", None
     if len(data) > MAX_ATTACHMENT_BYTES:
-        return False, "Attachments are limited to 20 MB each."
-    allowed = (
-        mime_type.startswith("image/")
-        or mime_type.startswith("audio/")
-        or mime_type.startswith("video/")
-    )
-    if not allowed:
-        return False, "Only image, audio, and video files are supported."
-    safe_name = Path(file_name or "attachment").name[:180]
-    label = "[Image]" if mime_type.startswith("image/") else (
-        "[Audio]" if mime_type.startswith("audio/") else "[Video]"
-    )
+        return False, "Attachments are limited to 20 MB each.", None
+    if ext not in ALL_UPLOAD_TYPES:
+        return False, "This file type is not allowed. Use photos, audio, video or documents (PDF, Word, Excel, PowerPoint, text, ZIP).", None
+    if not _sniff_ok(ext, data):
+        return False, "The file's contents do not match its type.", None
+    mime = ALL_UPLOAD_TYPES[ext]
+    if ext in IMAGE_TYPES:
+        data, mime = _compress_image(data, ext)
+    kind = attachment_kind(mime)
+    return True, "", {
+        "file_name": name, "mime": mime, "kind": kind, "data": data,
+        "label": attachment_label(kind, name),
+    }
+
+
+def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data: bytes):
+    """Validate and store a photo, audio, video or document in SQLite."""
+    ensure_database_ready()
+    ok, err, att = prepare_attachment(file_name, data)
+    if not ok:
+        return False, err
     with db(write=True) as c:
         conv = c.execute(
             "SELECT user_a_id, user_b_id FROM conversations WHERE id=?", (conv_id,)
@@ -878,22 +1125,43 @@ def send_attachment(me: int, conv_id: int, file_name: str, mime_type: str, data:
         expiry = _expiry_for_conversation(c, conv_id)
         cur = c.execute(
             "INSERT INTO messages (conversation_id, sender_id, body, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-            (conv_id, me, label, ts(), expiry),
+            (conv_id, me, att["label"], ts(), expiry),
         )
         c.execute(
             "INSERT INTO message_attachments (message_id, file_name, mime_type, file_data, file_size) "
             "VALUES (?, ?, ?, ?, ?)",
-            (cur.lastrowid, safe_name, mime_type, sqlite3.Binary(data), len(data)),
+            (cur.lastrowid, att["file_name"], att["mime"], sqlite3.Binary(att["data"]), len(att["data"])),
         )
     return True, "Attachment sent."
 
 
-def _expiry_for_conversation(conn: sqlite3.Connection, conv_id: int) -> str | None:
-    row = conn.execute(
-        "SELECT disappearing_seconds FROM conversations WHERE id=?", (conv_id,)
-    ).fetchone()
-    seconds = int(row[0] or 0) if row else 0
-    return ts(utcnow() + timedelta(seconds=seconds)) if seconds > 0 else None
+def get_attachment(me: int, attachment_id: int):
+    """The attachment (with bytes) only if `me` belongs to its conversation."""
+    with db() as c:
+        row = c.execute(
+            "SELECT a.id, a.file_name, a.mime_type, a.file_size, a.file_data FROM message_attachments a "
+            "JOIN messages m ON m.id = a.message_id "
+            "JOIN conversations cv ON cv.id = m.conversation_id "
+            "WHERE a.id = ? AND (cv.user_a_id = ? OR cv.user_b_id = ?)",
+            (attachment_id, me, me),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_attachments(me: int, conv_id: int, limit: int = 60):
+    """Metadata of shared files, newest first (no file bytes)."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT a.id, a.file_name, a.mime_type, a.file_size, m.created_at, m.sender_id "
+            "FROM message_attachments a "
+            "JOIN messages m ON m.id = a.message_id "
+            "JOIN conversations cv ON cv.id = m.conversation_id "
+            "WHERE cv.id = ? AND (cv.user_a_id = ? OR cv.user_b_id = ?) "
+            "AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = m.id AND h.user_id = ?) "
+            "ORDER BY a.id DESC LIMIT ?",
+            (conv_id, me, me, me, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def set_disappearing_timer(me: int, conv_id: int, seconds: int) -> tuple[bool, str]:
@@ -912,41 +1180,47 @@ def set_disappearing_timer(me: int, conv_id: int, seconds: int) -> tuple[bool, s
     return True, "Disappearing-message timer updated. It applies to new messages only."
 
 
-def delete_message(me: int, conv_id: int, message_id: int) -> tuple[bool, str]:
-    """Delete one of the current user's messages for both chat participants."""
-    with db(write=True) as c:
-        cur = c.execute(
-            "DELETE FROM messages WHERE id=? AND conversation_id=? AND sender_id=? "
-            "AND EXISTS (SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?))",
-            (message_id, conv_id, me, conv_id, me, me),
-        )
-    if cur.rowcount:
-        return True, "Message deleted for everyone."
-    return False, "Message could not be deleted. You can only delete your own messages."
+def delete_message(me: int, conv_id: int, message_id: int, for_everyone: bool = True) -> tuple[bool, str]:
+    """Delete a message at any time.
 
-
-def ensure_attachment_schema() -> None:
-    """Create the attachment table even when Streamlit reuses a cached init."""
+    for_everyone=True  removes your own message (and its file) for both people.
+    for_everyone=False hides any message in the chat from your view only.
+    """
+    ensure_database_ready()
     with db(write=True) as c:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS message_attachments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id INTEGER NOT NULL UNIQUE
-                    REFERENCES messages(id) ON DELETE CASCADE,
-                file_name TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                file_data BLOB NOT NULL,
-                file_size INTEGER NOT NULL
+        member = c.execute(
+            "SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?)",
+            (conv_id, me, me),
+        ).fetchone()
+        if member is None:
+            return False, "Conversation not found."
+        if for_everyone:
+            cur = c.execute(
+                "DELETE FROM messages WHERE id=? AND conversation_id=? AND sender_id=?",
+                (message_id, conv_id, me),
             )
-            """
+            if cur.rowcount:
+                return True, "Message deleted for everyone."
+            return False, "You can only delete your own messages for everyone."
+        exists = c.execute(
+            "SELECT 1 FROM messages WHERE id=? AND conversation_id=?", (message_id, conv_id)
+        ).fetchone()
+        if exists is None:
+            return False, "That message no longer exists."
+        c.execute(
+            "INSERT OR IGNORE INTO message_hidden (message_id, user_id) VALUES (?, ?)",
+            (message_id, me),
         )
+    return True, "Message deleted for you."
 
 
 def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
-    """Returns (messages oldest->newest, total_count). Empty for non-participants."""
+    """Returns (messages oldest->newest, total_count). Empty for non-participants.
+
+    Attachment *metadata* is included (att_id, file_name, mime_type, file_size); the file
+    bytes are never loaded here, so refreshing the chat stays fast.
+    """
     ensure_database_ready()
-    ensure_attachment_schema()
     with db(write=True) as c:
         conv = c.execute(
             "SELECT 1 FROM conversations WHERE id=? AND (user_a_id=? OR user_b_id=?)",
@@ -954,21 +1228,25 @@ def fetch_messages(me: int, conv_id: int, limit: int = PAGE_SIZE):
         ).fetchone()
         if conv is None:
             return [], 0
-        # Expired rows are removed from SQLite; linked media is removed by FK cascade.
+        # Expired rows are removed from SQLite; linked files are removed by FK cascade.
         c.execute(
             "DELETE FROM messages WHERE conversation_id=? AND expires_at IS NOT NULL AND expires_at<=?",
             (conv_id, ts()),
         )
         total = c.execute(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conv_id,)
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=? "
+            "AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = messages.id AND h.user_id = ?)",
+            (conv_id, me),
         ).fetchone()[0]
         rows = c.execute(
             "SELECT m.id, m.sender_id, m.body, m.created_at, m.read_at, m.expires_at, "
-            "a.file_name, a.mime_type, a.file_data, a.file_size "
+            "a.id AS att_id, a.file_name, a.mime_type, a.file_size "
             "FROM (SELECT id, sender_id, body, created_at, read_at, expires_at FROM messages "
-            "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) m "
+            "      WHERE conversation_id=? "
+            "      AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id = messages.id AND h.user_id = ?) "
+            "      ORDER BY id DESC LIMIT ?) m "
             "LEFT JOIN message_attachments a ON a.message_id=m.id ORDER BY m.id ASC",
-            (conv_id, limit),
+            (conv_id, me, limit),
         ).fetchall()
     return [dict(r) for r in rows], total
 
@@ -1105,12 +1383,64 @@ def highlight(text: str, query: str) -> str:
     return "".join(out)
 
 
+_INLINE_CACHE: "OrderedDict[int, str]" = OrderedDict()
+_inline_cache_size = 0
+
+
+def _inline_media_html(me: int, att_id: int, kind: str) -> str:
+    """<img>/<audio> markup with the file embedded as a data URI (cached, size-bounded)."""
+    global _inline_cache_size
+    cached = _INLINE_CACHE.get(att_id)
+    if cached is not None:
+        _INLINE_CACHE.move_to_end(att_id)
+        return cached
+    row = get_attachment(me, att_id)
+    if row is None:
+        return ""
+    uri = f"data:{esc(row['mime_type'])};base64,{base64.b64encode(row['file_data']).decode('ascii')}"
+    if kind == "image":
+        markup = f'<img class="nx-media-image" alt="{esc(row["file_name"])}" src="{uri}">'
+    else:
+        markup = f'<audio class="nx-media-player" controls preload="none" src="{uri}"></audio>'
+    _INLINE_CACHE[att_id] = markup
+    _inline_cache_size += len(markup)
+    while _INLINE_CACHE and (_inline_cache_size > INLINE_CACHE_BYTES or len(_INLINE_CACHE) > 80):
+        _, old = _INLINE_CACHE.popitem(last=False)
+        _inline_cache_size -= len(old)
+    return markup
+
+
+DOC_ICONS = {
+    "pdf": "📕", "doc": "📘", "docx": "📘", "odt": "📘", "rtf": "📘",
+    "xls": "📗", "xlsx": "📗", "ods": "📗", "csv": "📗",
+    "ppt": "📙", "pptx": "📙", "odp": "📙", "zip": "🗜️",
+}
+
+
+def _file_card_html(m: dict, kind: str, hint: str) -> str:
+    name = m["file_name"] or "file"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    icon = {"image": "📷", "audio": "🎵", "video": "🎥"}.get(kind) or DOC_ICONS.get(ext, "📄")
+    display = "Voice message" if attachment_label(kind, name) == "[Voice message]" else name
+    return (
+        f'<div class="nx-doc"><div class="nx-doc-icon">{icon}</div><div>'
+        f'<div class="nx-doc-name">{esc(display)}</div>'
+        f'<div class="nx-doc-sub">{esc(fmt_size(m["file_size"] or 0))} · {esc(hint)}</div></div></div>'
+    )
+
+
 def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> str:
     """Chat window markup. Items are emitted newest-first inside a column-reverse
     flex container, so the view is always pinned to the latest message without
     any JavaScript."""
     q = (query or "").strip()
     today = to_local(utcnow(), offset).date()
+    inline_candidates = sorted(
+        m["att_id"] for m in messages
+        if m.get("att_id") and attachment_kind(m.get("mime_type")) in ("image", "audio")
+        and (m.get("file_size") or 0) <= INLINE_MAX_BYTES
+    )
+    inline_ids = set(inline_candidates[-INLINE_MEDIA_LIMIT:])
     chunks: list[str] = []
     last_day = None
     for m in messages:
@@ -1121,20 +1451,25 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
             chunks.append(f'<div class="nx-day"><span>{esc(day_label(local.date(), today))}</span></div>')
             last_day = local.date()
         mine = m["sender_id"] == me
-        body = highlight(m["body"], q).replace("\n", "<br>")
         media_html = ""
-        if m.get("file_data") is not None:
-            encoded = base64.b64encode(m["file_data"]).decode("ascii")
-            mime = esc(m.get("mime_type") or "application/octet-stream")
-            filename = esc(m.get("file_name") or "attachment")
-            uri = f"data:{mime};base64,{encoded}"
-            if mime.startswith("image/"):
-                media_html = f'<img class="nx-media-image" src="{uri}" alt="{filename}">'
-            elif mime.startswith("audio/"):
-                media_html = f'<audio class="nx-media-player" controls preload="metadata" src="{uri}"></audio>'
-            elif mime.startswith("video/"):
-                media_html = f'<video class="nx-media-video" controls preload="metadata" src="{uri}"></video>'
-            media_html += f'<div class="nx-file-name">{filename} · {m.get("file_size", 0) // 1024} KB</div>'
+        text_html = ""
+        show_text = True
+        if m.get("att_id"):
+            kind = attachment_kind(m.get("mime_type"))
+            show_text = not (m["body"] in FIXED_LABELS or m["body"].startswith("[File] "))
+            if m["att_id"] in inline_ids:
+                media_html = _inline_media_html(me, m["att_id"], kind)
+                if kind == "audio" and attachment_label(kind, m["file_name"]) != "[Voice message]":
+                    media_html = f'<div class="nx-doc-name">🎵 {esc(m["file_name"])}</div>' + media_html
+            elif kind == "video":
+                media_html = _file_card_html(m, kind, "Open Files to play it")
+            elif kind in ("image", "audio"):
+                media_html = _file_card_html(m, kind, "Open Files to view it")
+            else:
+                media_html = _file_card_html(m, kind, "Open Files to download")
+        if show_text:
+            body = highlight(m["body"], q).replace("\n", "<br>")
+            text_html = f'<div class="nx-text">{body}</div>'
         tick = ""
         if mine:
             tick = (
@@ -1144,7 +1479,7 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
             )
         chunks.append(
             f'<div class="nx-row {"out" if mine else "in"}"><div class="nx-bubble">'
-            f'<div class="nx-text">{body}</div>{media_html}'
+            f'{media_html}{text_html}'
             f'<div class="nx-meta">{esc(fmt_clock(local))}{tick}</div></div></div>'
         )
     if not chunks:
@@ -1246,9 +1581,13 @@ html,body,[data-testid="stApp"],button,input,textarea{
 .nx-tick{letter-spacing:-2px;}
 .nx-tick.read{color:#BFF3FF;opacity:1;}
 .nx-text{white-space:normal;overflow-wrap:anywhere;word-break:break-word;}
-.nx-media-image,.nx-media-video{display:block;max-width:100%;max-height:360px;border-radius:12px;margin-top:8px;}
-.nx-media-player{display:block;width:min(100%,360px);margin-top:8px;}
-.nx-file-name{font-size:.7rem;opacity:.75;margin-top:4px;overflow-wrap:anywhere;}
+.nx-media-image{display:block;max-width:100%;max-height:340px;border-radius:12px;margin:2px 0 4px;}
+.nx-media-player{display:block;width:min(100%,280px);height:38px;margin:2px 0 4px;}
+.nx-doc{display:flex;align-items:center;gap:10px;padding:8px 10px;margin:2px 0 4px;border-radius:12px;
+  background:rgba(0,0,0,.2);}
+.nx-doc-icon{font-size:1.5rem;line-height:1;}
+.nx-doc-name{font-weight:600;font-size:.86rem;overflow-wrap:anywhere;}
+.nx-doc-sub{font-size:.72rem;opacity:.75;margin-top:2px;}
 .nx-text mark{background:rgba(255,214,102,.9);color:#10182A;border-radius:4px;padding:0 2px;}
 .nx-day{display:flex;justify-content:center;margin:10px 0 4px;}
 .nx-day span{font-size:.72rem;padding:4px 12px;border-radius:999px;
@@ -1316,6 +1655,7 @@ html{color-scheme:light;}
 }
 .nx-logo::after{content:"";position:absolute;inset:7px;border-radius:50%;background:#FFFFFF;}
 .nx-row.in .nx-bubble{background:#FFFFFF;color:var(--nx-text);border:1px solid var(--nx-line);border-bottom-left-radius:4px;}
+.nx-row.in .nx-doc{background:rgba(17,24,39,.06);}
 .stButton > button, [data-testid="stFormSubmitButton"] button, [data-testid="stPopover"] > div > button{
   background:rgba(255,255,255,.9);color:var(--nx-text);}
 [data-baseweb="input"], [data-baseweb="base-input"]{background:#FFFFFF !important;border-radius:12px;}
@@ -1367,6 +1707,9 @@ html{color-scheme:dark;}
 [data-testid="stAlert"], [data-testid="stAlertContainer"]{background:rgba(255,255,255,.06) !important;
   border:1px solid var(--nx-line);border-radius:12px;color:var(--nx-text);}
 [data-testid="stToast"]{background:#10182A !important;color:var(--nx-text) !important;border:1px solid var(--nx-line);}
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, [data-testid="stCheckbox"] p,
+[data-testid="stMarkdownContainer"] p, [data-baseweb="tab"] p{color:var(--nx-text) !important;}
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p{color:var(--nx-muted) !important;}
 </style>
 """
     )
@@ -1399,10 +1742,17 @@ def init_state() -> None:
         st.session_state.setdefault(key, value)
 
 
-def log_in(user_id: int) -> None:
+def log_in(user_id: int, remember: bool = False, existing_token: str | None = None) -> None:
+    """Start a session. With remember=True the browser gets a 30-day sign-in cookie."""
     st.session_state.clear()
     init_state()
     st.session_state.user_id = user_id
+    token = existing_token
+    if remember and token is None:
+        token = create_login_token(user_id)
+    if token:
+        st.session_state["_remember_token"] = token   # revoked again on log out
+        st.session_state["_cookie_token"] = token     # written to the browser once
     touch_presence(user_id, force=True)
 
 
@@ -1411,8 +1761,13 @@ def log_out() -> None:
     conv_id = st.session_state.get("in_call")
     if uid and conv_id:
         end_call(uid, conv_id)
+    # Forget this device: revoke the token from this session and from the browser cookie.
+    for token in {st.session_state.get("_remember_token"), get_cookie_token()}:
+        revoke_login_token(token)
     st.session_state.clear()
     init_state()
+    st.session_state["_clear_cookie"] = True
+    st.session_state["_autologin_done"] = True
 
 
 def switch_contact(me: int, contact_id: int) -> None:
@@ -1424,11 +1779,26 @@ def switch_contact(me: int, contact_id: int) -> None:
     st.session_state.side_view = "chats"
 
 
+def try_auto_login() -> bool:
+    """Sign the person in from the 'Keep me signed in' cookie. True if it worked."""
+    if st.session_state.get("_autologin_done"):
+        return False
+    st.session_state["_autologin_done"] = True
+    token = get_cookie_token()
+    uid = user_for_login_token(token)
+    if uid is None:
+        return False
+    log_in(uid, existing_token=token)
+    return True
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Auth screen
 # ─────────────────────────────────────────────────────────────────────────────
 
 def render_auth() -> None:
+    if st.session_state.pop("_clear_cookie", False):
+        st.html(cookie_script(None), unsafe_allow_javascript=True)
     _, mid, _ = st.columns([1, 1.3, 1])
     with mid:
         st.html(
@@ -1446,6 +1816,11 @@ def render_auth() -> None:
                     password = st.text_input(
                         "Password", type="password", key="login_password", max_chars=MAX_PASSWORD_LEN
                     )
+                    remember = st.checkbox(
+                        "Keep me signed in on this device",
+                        key="login_remember",
+                        help=f"Stays signed in for {REMEMBER_DAYS} days. Don't use this on a shared computer.",
+                    )
                     submitted = st.form_submit_button("Log in", type="primary", width="stretch")
                 if submitted:
                     now = time.time()
@@ -1461,7 +1836,7 @@ def render_auth() -> None:
                                 st.session_state.login_locked_until = now + LOGIN_LOCK_SECONDS
                             st.error("Wrong username or password.")
                         else:
-                            log_in(user_id)
+                            log_in(user_id, remember=bool(remember))
                             st.rerun()
 
             with tab_signup:
@@ -1478,11 +1853,14 @@ def render_auth() -> None:
                     new_pw2 = st.text_input(
                         "Confirm password", type="password", key="signup_confirm", max_chars=MAX_PASSWORD_LEN
                     )
+                    new_remember = st.checkbox(
+                        "Keep me signed in on this device", key="signup_remember",
+                    )
                     created = st.form_submit_button("Create account", type="primary", width="stretch")
                 if created:
                     ok, message, user_id = register_user(new_user, new_name, new_pw, new_pw2)
                     if ok:
-                        log_in(user_id)
+                        log_in(user_id, remember=bool(new_remember))
                         st.rerun()
                     else:
                         st.error(message)
@@ -1744,10 +2122,47 @@ def head_identity(contact_id: int) -> None:
     )
 
 
+def files_viewer(me: int, conv_id: int) -> None:
+    """Every shared photo, voice note, audio, video and document, with preview + download."""
+    items = list_attachments(me, conv_id)
+    if not items:
+        st.caption("No photos, videos, voice messages or documents shared yet.")
+        return
+    offset = tz_offset_minutes()
+    names = {0: "Choose a file…"}
+    for it in items:
+        kind = attachment_kind(it["mime_type"])
+        ext = it["file_name"].rsplit(".", 1)[-1].lower() if "." in it["file_name"] else ""
+        icon = {"image": "📷", "audio": "🎵", "video": "🎥"}.get(kind) or DOC_ICONS.get(ext, "📄")
+        who = "You" if it["sender_id"] == me else "Them"
+        when = to_local(parse_ts(it["created_at"]), offset).strftime("%b %d, %I:%M %p").replace(" 0", " ")
+        names[it["id"]] = f"{icon} {it['file_name']} · {fmt_size(it['file_size'])} · {who}, {when}"
+    choice = st.selectbox("Shared files", list(names), format_func=names.get, key=f"file_pick_{conv_id}")
+    if not choice:
+        return
+    row = get_attachment(me, choice)
+    if row is None:
+        st.error("That file is no longer available.")
+        return
+    kind = attachment_kind(row["mime_type"])
+    if kind == "image":
+        st.image(row["file_data"])
+    elif kind == "audio":
+        st.audio(row["file_data"], format=row["mime_type"])
+    elif kind == "video":
+        st.video(row["file_data"], format=row["mime_type"])
+    else:
+        st.caption(f"{row['file_name']} · {fmt_size(row['file_size'])}")
+    st.download_button(
+        "Download", row["file_data"], file_name=row["file_name"], mime=row["mime_type"],
+        key=f"file_dl_{choice}", on_click="ignore", width="stretch",
+    )
+
+
 def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
     in_call = st.session_state.get("in_call") == conv["id"]
     with st.container(key="chathead"):
-        c1, c2, c3, c4 = st.columns([5, 1.7, 1.45, 1.45], vertical_alignment="center", gap="small")
+        c1, c2, c3, c5, c4 = st.columns([4.2, 1.7, 1.3, 1.3, 1.3], vertical_alignment="center", gap="small")
         with c1:
             st.fragment(head_identity, run_every=6)(contact["id"])
         with c2:
@@ -1772,6 +2187,9 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
                     placeholder="Type to filter messages",
                 )
                 st.caption("Press Enter to apply. Clear the box to see everything.")
+        with c5:
+            with st.popover("Files", icon=":material/folder_open:", width="stretch"):
+                files_viewer(me["id"], conv["id"])
         with c4:
             with st.popover("More", icon=":material/more_horiz:", width="stretch"):
                 st.markdown(f"**{contact['display_name']}**")
@@ -1810,6 +2228,43 @@ def render_chat_header(me: dict, contact: dict, conv: dict) -> None:
                     st.session_state.in_call = None
                     st.toast("Contact removed.")
                     st.rerun()
+
+
+def delete_panel(me_id: int, conv_id: int, messages: list[dict]) -> None:
+    """Delete any message, any time: for yourself, or (your own messages) for everyone."""
+    with st.expander("Delete messages", expanded=False):
+        recent = list(reversed(messages))[:80]
+        if not recent:
+            st.caption("No messages to delete.")
+            return
+        offset = tz_offset_minutes()
+        version = st.session_state.get(f"del_version_{conv_id}", 0)  # resets the checkbox after each delete
+        choices: dict[str, dict] = {}
+        for m in recent:
+            who = "You" if m["sender_id"] == me_id else "Them"
+            when = fmt_clock(to_local(parse_ts(m["created_at"]), offset))
+            choices[f"{who} · {when} · {short_preview(m['body'], 60)} · #{m['id']}"] = m
+        picked = st.selectbox("Choose a message", list(choices), key=f"delete_message_select_{conv_id}")
+        target = choices[picked]
+        confirm = st.checkbox("Yes, delete this message", key=f"delete_confirm_{conv_id}_{version}")
+        d1, d2 = st.columns(2)
+        mine = target["sender_id"] == me_id
+        if d1.button("Delete for me", key=f"delete_me_{conv_id}_{version}", disabled=not confirm, width="stretch"):
+            ok, msg = delete_message(me_id, conv_id, target["id"], for_everyone=False)
+            (st.toast if ok else st.error)(msg)
+            if ok:
+                st.session_state[f"del_version_{conv_id}"] = version + 1
+                st.rerun(scope="fragment")
+        if d2.button(
+            "Delete for everyone", key=f"delete_all_{conv_id}_{version}", type="primary",
+            disabled=not (confirm and mine), width="stretch",
+            help="Only your own messages can be deleted for everyone." if not mine else None,
+        ):
+            ok, msg = delete_message(me_id, conv_id, target["id"], for_everyone=True)
+            (st.toast if ok else st.error)(msg)
+            if ok:
+                st.session_state[f"del_version_{conv_id}"] = version + 1
+                st.rerun(scope="fragment")
 
 
 def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
@@ -1851,13 +2306,7 @@ def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
 
     # Per-chat disappearing-message controls. The timer affects newly sent messages.
     with st.expander("Disappearing messages", expanded=False):
-        current_timer = 0
-        with db() as c:
-            timer_row = c.execute(
-                "SELECT disappearing_seconds FROM conversations WHERE id=?", (conv_id,)
-            ).fetchone()
-        if timer_row:
-            current_timer = int(timer_row[0] or 0)
+        current_timer = int(conv.get("disappearing_seconds") or 0)
         timer_options = {
             "Off": 0,
             "24 hours": 86400,
@@ -1880,34 +2329,7 @@ def chat_body(me_id: int, conv_id: int, contact_id: int, query: str) -> None:
 
     st.html(build_chat_html(me_id, messages, query, tz_offset_minutes()))
 
-    # A simple message manager keeps the chat bubbles compact while giving each
-    # of the user's own messages an explicit delete-for-everyone action.
-    own_messages = [m for m in messages if m["sender_id"] == me_id]
-    if own_messages:
-        with st.expander("Delete one of your messages", expanded=False):
-            choices = {
-                f"{fmt_clock(to_local(parse_ts(m['created_at']), tz_offset_minutes()))} · {short_preview(m['body'], 70)} · #{m['id']}": m["id"]
-                for m in reversed(own_messages)
-            }
-            selected_message = st.selectbox(
-                "Choose a message",
-                list(choices),
-                key=f"delete_message_select_{conv_id}",
-            )
-            confirm_delete = st.checkbox(
-                "Delete this message for everyone",
-                key=f"delete_message_confirm_{conv_id}",
-            )
-            if st.button(
-                "Delete message",
-                key=f"delete_message_btn_{conv_id}",
-                disabled=not confirm_delete,
-                type="secondary",
-            ):
-                ok, message = delete_message(me_id, conv_id, choices[selected_message])
-                (st.toast if ok else st.error)(message)
-                if ok:
-                    st.rerun(scope="fragment")
+    delete_panel(me_id, conv_id, messages)
 
 
 def render_call(me: dict, contact: dict, conv: dict) -> None:
@@ -2049,9 +2471,37 @@ def render_settings(me: dict) -> None:
     st.caption(
         "You can safely sign out. Your account and chat history will remain saved in the SQLite database."
     )
-    if st.button("Log out", key="settings_logout_btn", icon=":material/logout:"):
-        log_out()
-        st.rerun()
+    a1, a2 = st.columns(2)
+    with a1:
+        if st.button("Log out", key="settings_logout_btn", icon=":material/logout:", width="stretch"):
+            log_out()
+            st.rerun()
+    with a2:
+        if st.button(
+            "Sign out everywhere", key="settings_signout_all", icon=":material/devices:", width="stretch",
+            help="Ends every 'Keep me signed in' session on all your devices, including this one.",
+        ):
+            revoke_all_login_tokens(me["id"])
+            log_out()
+            st.rerun()
+
+
+def send_uploaded_files(me: int, conv_id: int, files) -> bool:
+    """Send each chosen file as its own message. Returns True if anything was sent."""
+    files = list(files or [])
+    if len(files) > MAX_FILES_PER_SEND:
+        st.error(f"You can send up to {MAX_FILES_PER_SEND} files at a time.")
+        return False
+    sent = 0
+    for f in files:
+        ok, msg = send_attachment(me, conv_id, f.name, f.type or "", f.getvalue())
+        if ok:
+            sent += 1
+        else:
+            st.error(f"{f.name}: {msg}")
+    if sent:
+        st.toast(f"{sent} file{'s' if sent != 1 else ''} sent.")
+    return sent > 0
 
 
 def render_main(me: dict) -> None:
@@ -2076,45 +2526,21 @@ def render_main(me: dict) -> None:
         render_call(me, contact, conv)
         return
 
-    with st.popover("＋ Attach media", icon=":material/attach_file:"):
+    with st.popover("＋ Attach files", icon=":material/attach_file:"):
         with st.form(f"upload_form_{conv['id']}", clear_on_submit=True):
             uploaded = st.file_uploader(
-                "Choose an image, audio, or video",
+                "Photos, videos, audio or documents",
                 type=ALLOWED_MEDIA_TYPES,
-                accept_multiple_files=False,
-                help="Maximum file size: 20 MB.",
+                accept_multiple_files=True,
+                help="Up to 5 files, 20 MB each. PDF, Word, Excel, PowerPoint, text, ZIP, images, audio, video.",
                 key=f"media_upload_{conv['id']}",
             )
-            upload_submit = st.form_submit_button("Send attachment", type="primary", width="stretch")
+            upload_submit = st.form_submit_button("Send", type="primary", width="stretch")
         if upload_submit:
-            if uploaded is None:
-                st.warning("Choose a file first.")
-            else:
-                mime = uploaded.type or ""
-                if not mime.startswith(("image/", "audio/", "video/")):
-                    ext = Path(uploaded.name).suffix.lower()
-                    mime = {
-                        ".png": "image/png",
-                        ".jpg": "image/jpeg",
-                        ".jpeg": "image/jpeg",
-                        ".gif": "image/gif",
-                        ".webp": "image/webp",
-                        ".mp3": "audio/mpeg",
-                        ".wav": "audio/wav",
-                        ".m4a": "audio/mp4",
-                        ".ogg": "audio/ogg",
-                        ".aac": "audio/aac",
-                        ".mp4": "video/mp4",
-                        ".mov": "video/quicktime",
-                        ".webm": "video/webm",
-                        ".m4v": "video/x-m4v",
-                    }.get(ext, mime)
-                ok, msg = send_attachment(
-                    me["id"], conv["id"], uploaded.name, mime, uploaded.getvalue()
-                )
-                (st.toast if ok else st.error)(msg)
-                if ok:
-                    st.rerun()
+            if not uploaded:
+                st.warning("Choose at least one file first.")
+            elif send_uploaded_files(me["id"], conv["id"], uploaded):
+                st.rerun()
 
         st.divider()
         st.caption("Or record a voice message")
@@ -2279,6 +2705,9 @@ def main() -> None:
     init_state()
 
     try:
+        if st.session_state.user_id is None and try_auto_login():
+            st.rerun()
+
         if st.session_state.user_id is None:
             inject_css(str(st.session_state.get("theme_mode", "dark")))
             render_auth()
@@ -2297,6 +2726,9 @@ def main() -> None:
         st.session_state.enter_to_send = bool(me.get("enter_to_send", 1))
 
         inject_css(st.session_state.theme_mode)
+        cookie_token = st.session_state.pop("_cookie_token", None)
+        if cookie_token:  # write / refresh the "Keep me signed in" cookie, once
+            st.html(cookie_script(cookie_token), unsafe_allow_javascript=True)
         if st.session_state.sound_on:
             st.html(audio_helper_html(), unsafe_allow_javascript=True)
         render_sidebar(me)
