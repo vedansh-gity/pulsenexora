@@ -1617,11 +1617,106 @@ html,body,[data-testid="stApp"],button,input,textarea{
   background:var(--nx-card);border:1px solid var(--nx-line);}
 .nx-card .nx-sub{font-size:.76rem;color:var(--nx-muted);}
 
-@media (max-width: 640px){
-  [data-testid="stMainBlockContainer"], .block-container{padding:.8rem .8rem 6rem;}
-  .nx-bubble{max-width:86%;}
-  .nx-chat{height:calc(100vh - 300px);}
+/* Responsive layout: tablets and narrow-screen phones */
+@media (max-width: 900px){
+  [data-testid="stMainBlockContainer"], .block-container{
+    width:100% !important; max-width:100% !important;
+    padding-left:1rem !important; padding-right:1rem !important;
+  }
+  [data-testid="stSidebar"]{
+    width:min(88vw, 340px) !important;
+    min-width:min(88vw, 340px) !important;
+    max-width:min(88vw, 340px) !important;
+  }
+  .nx-chat{width:100%; box-sizing:border-box;}
+  .nx-bubble{max-width:82%; min-width:0;}
+  .nx-media-image{max-width:100%; height:auto; object-fit:contain;}
+  video, audio, iframe{max-width:100%;}
+  [data-testid="stDataFrame"], [data-testid="stTable"]{max-width:100%; overflow-x:auto;}
 }
+
+@media (max-width: 640px){
+  html, body, [data-testid="stApp"], [data-testid="stAppViewContainer"]{
+    max-width:100vw !important; overflow-x:hidden !important;
+  }
+  [data-testid="stMain"], [data-testid="stMainBlockContainer"], .block-container{
+    width:100% !important; max-width:100% !important;
+    padding:.55rem .65rem 6.5rem !important;
+    margin:0 !important; box-sizing:border-box !important;
+  }
+  [data-testid="stHeader"]{height:2.5rem;}
+  [data-testid="stSidebar"]{
+    width: min(90vw, 330px) !important;
+    min-width: min(90vw, 330px) !important;
+    max-width: min(90vw, 330px) !important;
+  }
+  [data-testid="stSidebarContent"]{padding:.45rem .65rem 1rem !important;}
+  [data-testid="stHorizontalBlock"]{
+    flex-wrap:wrap !important; gap:.45rem !important;
+  }
+  [data-testid="stHorizontalBlock"] > [data-testid="column"]{
+    min-width:0 !important; flex:1 1 0 !important;
+  }
+  .nx-brand{gap:9px;}
+  .nx-wordmark{font-size:1rem; letter-spacing:.08em;}
+  .nx-tag{font-size:.68rem;}
+  .st-key-profilerow [data-testid="stHorizontalBlock"]{
+    flex-wrap:nowrap !important;
+  }
+  .st-key-profilerow [data-testid="column"]{min-width:0 !important;}
+  .nx-head{gap:9px; min-width:0;}
+  .nx-head > div:last-child{min-width:0; overflow:hidden;}
+  .nx-head .nx-name{font-size:.94rem; overflow-wrap:anywhere;}
+  .nx-status{font-size:.7rem; overflow-wrap:anywhere;}
+  .st-key-chathead{padding:.45rem .6rem; border-radius:14px;}
+  .nx-chat{
+    height:calc(100dvh - 275px) !important;
+    min-height:220px !important;
+    max-height:calc(100dvh - 245px);
+    padding:12px 9px !important;
+    border-radius:15px;
+    gap:7px;
+  }
+  .nx-bubble{
+    max-width:88% !important;
+    padding:8px 10px 6px;
+    font-size:.88rem;
+  }
+  .nx-media-image{max-height:240px;}
+  .nx-media-player{width:100%; max-width:240px;}
+  .nx-doc{gap:7px; padding:8px;}
+  .nx-doc-name{font-size:.8rem;}
+  .nx-welcome{
+    margin:8vh auto 0; padding:25px 17px;
+    width:100%; box-sizing:border-box;
+  }
+  .nx-hero{padding:1.2rem 0 .8rem;}
+  .nx-hero .nx-wordmark{font-size:1.45rem; letter-spacing:.09em;}
+  .st-key-authcard{padding:1rem .85rem;}
+  [data-testid="stChatInput"]{
+    width:100% !important; border-radius:15px;
+  }
+  [data-testid="stChatInput"] textarea{
+    font-size:16px !important; /* prevents iOS Safari zoom on focus */
+  }
+  [data-testid="stPopover"]{max-width:100%;}
+  [data-testid="stPopoverBody"], [data-baseweb="popover"]{
+    max-width:calc(100vw - 24px) !important;
+  }
+  button, [role="button"]{touch-action:manipulation;}
+}
+
+@media (max-width: 380px){
+  [data-testid="stMainBlockContainer"], .block-container{
+    padding-left:.45rem !important; padding-right:.45rem !important;
+  }
+  .nx-chat{padding:9px 6px !important;}
+  .nx-bubble{max-width:91% !important; font-size:.84rem;}
+  .nx-wordmark{font-size:.9rem;}
+  .nx-brand{gap:7px;}
+  .nx-logo{width:30px;height:30px;}
+}
+
 @media (prefers-reduced-motion: reduce){
   .stButton > button, [class*="st-key-contact"]{transition:none;}
 }
