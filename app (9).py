@@ -1494,6 +1494,34 @@ def build_chat_html(me: int, messages: list[dict], query: str, offset: int) -> s
 # ─────────────────────────────────────────────────────────────────────────────
 BASE_CSS = """
 <style>
+/* ALWAYS KEEP THE SIDEBAR REOPEN BUTTON VISIBLE */
+[data-testid="stExpandSidebarButton"] {
+    display: flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    position: fixed !important;
+    top: 12px !important;
+    left: 12px !important;
+    z-index: 999999 !important;
+}
+
+[data-testid="stExpandSidebarButton"] button {
+    display: flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    color: #8B5CF6 !important;
+    background: rgba(15, 23, 42, 0.95) !important;
+    border: 1px solid rgba(139, 92, 246, 0.5) !important;
+    border-radius: 10px !important;
+    min-width: 38px !important;
+    min-height: 38px !important;
+}
+
+[data-testid="stExpandSidebarButton"] button:hover {
+    background: #252044 !important;
+}
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&display=swap');
 
 html,body,[data-testid="stApp"],button,input,textarea{
